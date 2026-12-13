@@ -1,3 +1,6 @@
+// backend/src/autoTrading/traderPanelWindows.selftest.ts runs this file under Node's type stripping (the selftest
+// runner only finds backend files): keep the explicit .ts extensions, no ~/ alias, and only erasable TypeScript
+// syntax here, or `yarn selftest` breaks.
 import { endedWithinRetention, stillOursInSchedule } from "../../../backend/src/autoTrading/finishedWindows.ts";
 import type { TradingSchedules } from "../../../backend/src/autoTrading/finishedWindows.ts";
 import type { AutoTraderStatus, FinishedWindow } from "../../../backend/src/autoTrading/autoTraderState.types.ts";
@@ -12,8 +15,9 @@ export type TraderPanelWindow = FinishedWindow & { ended: boolean };
  * window in the schedule (stillOursInSchedule): not one the user deleted or edited, or that a user entry at its
  * start kept from being written, even before the backend's next reconcile catches up. Without the config to
  * check against, no ended ones. The 24 h is applied here too: the status stops refreshing while trading is off.
- * Older backends publish no finished_windows nor owned_entries: their plan windows split at nowMs, checked
- * against the schedule alone. A window the backend lists as ended shows once, with the end it really had.
+ * Backends from before finished_windows existed publish none: their ended plan windows are still checked
+ * against the schedule and owned_entries. Only those from before owned_entries (#38) lack it too, and are
+ * checked against the schedule alone. A window the backend lists as ended shows once, with the end it really had.
  */
 export function traderPanelWindows(
   status: AutoTraderStatus,
