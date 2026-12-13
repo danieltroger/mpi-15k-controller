@@ -39,6 +39,20 @@ export type StateWindow = {
   avg_spot: number;
 };
 
+/** Why the trader planned one of its schedule entries, as the plan that wrote it said */
+export type OwnedWindowReason = {
+  reason: string;
+  /** As StateWindow.hold: set (true) only on a hold */
+  hold?: boolean;
+};
+
+/**
+ * A schedule entry of the trader's whose window has ended, as it ended up in the schedule: a window the guard
+ * stubbed or a re-plan trimmed shows the end it really had, not the one first planned. reason is "" for an
+ * entry written before reasons were kept that the last plan no longer listed.
+ */
+export type FinishedWindow = Pick<StateWindow, "start" | "end" | "watts" | "kind" | "hold" | "reason">;
+
 export type AutoTraderState = {
   last_plan?: {
     generated_at: string;
@@ -56,10 +70,22 @@ export type AutoTraderState = {
      */
     expected_spot?: ExpectedSpotEstimate;
   };
-  /** Exactly the schedule entries the auto trader wrote (used to tell ours from the user's) */
+  /**
+   * Exactly the schedule entries the auto trader wrote (used to tell ours from the user's). A window that has
+   * ended stays ours, in the schedule, until the 24 h prune (scheduleOwnership.ts' applyPlan) removes it.
+   */
   owned_entries: {
     selling: Record<string, { end_time: string; power_watts: number }>;
     buying: Record<string, { end_time: string; charging_power: number }>;
+  };
+  /**
+   * Why each entry in owned_entries was planned, under the same keys, for as long as it stays ours:
+   * last_plan.windows holds only the newest plan's windows, and a window that has ended is listed with its
+   * reason until it is pruned. State files from before it existed get it seeded from last_plan on load.
+   */
+  owned_window_reasons: {
+    selling: Record<string, OwnedWindowReason>;
+    buying: Record<string, OwnedWindowReason>;
   };
   /** Time ranges where the user deleted one of our windows — don't re-plan trades there until they pass */
   vetoes: { start: string; end: string; kind: "sell" | "buy"; noticed_at: string }[];
@@ -95,8 +121,14 @@ export type AutoTraderStatus = {
   guard?: AutoTraderState["guard"];
   last_error?: AutoTraderState["last_error"];
   last_settlement?: AutoTraderState["last_settlement"];
+  /** The trader's sell / buy entries that haven't ended (the ended ones are in finished_windows) */
   owned_selling_windows?: number;
   owned_buying_windows?: number;
+  /**
+   * The trader's windows that ended within the last 24 h, oldest first, with why they were planned. Absent
+   * from backends that deleted ended windows at the next plan.
+   */
+  finished_windows?: FinishedWindow[];
   /**
    * The ownership record itself, so the frontend can badge exactly the schedule entries the trader
    * owns — last_plan.windows is a lossy proxy (a window kept through a keepActiveWindows replan is

@@ -314,7 +314,12 @@ function scheduleHarness(): { ctx: ScheduleOwnershipContext; config: () => Confi
     scheduled_power_selling: { ...default_config.scheduled_power_selling, schedule: {} },
     scheduled_power_buying: { ...default_config.scheduled_power_buying, schedule: {} },
   };
-  const state: AutoTraderState = { owned_entries: { selling: {}, buying: {} }, vetoes: [], forecast_log: {} };
+  const state: AutoTraderState = {
+    owned_entries: { selling: {}, buying: {} },
+    owned_window_reasons: { selling: {}, buying: {} },
+    vetoes: [],
+    forecast_log: {},
+  };
   const setConfig = (update: (previous: Config) => Config) => {
     config = update(config);
   };

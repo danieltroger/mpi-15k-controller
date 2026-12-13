@@ -150,6 +150,11 @@
   color: var(--ink-2);
 }
 
+// A trader window that has ended, listed for a day after it: muted like the table's headers
+.buy-sell-config__row--ended {
+  color: var(--ink-2);
+}
+
 .buy-sell-config__meta {
   // These paragraphs hold generated prose of unbounded length (plan notes joined
   // with " · ", ISO horizons, blocked ranges). nowrap forced them onto one line

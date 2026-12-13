@@ -9,6 +9,8 @@ import type { Config } from "../config/config.types.ts";
 import type { useInfluxClient } from "../utilities/InfluxClientProvider.ts";
 import type { MqttValue } from "../sharedTypes.ts";
 import { type AutoTraderState, type AutoTraderStatus, loadAutoTraderState } from "./autoTraderState.ts";
+import { finishedWindows } from "./finishedWindows.ts";
+import { ownedEntriesNotEnded } from "./scheduleOwnership.ts";
 
 /**
  * Everything the trader's module-level functions share. Passed explicitly instead of closing over
@@ -76,19 +78,31 @@ export function withScheduleLock<T>(ctx: TraderCtx, fn: () => Promise<T>): Promi
  * reporting must never create reactive dependencies.
  */
 export function refreshStatus(ctx: TraderCtx, extra?: Partial<AutoTraderStatus>) {
+  const nowMs = Date.now();
+  const ownedNotEnded = ownedEntriesNotEnded(ctx.state.owned_entries, nowMs);
   ctx.setStatus(
-    untrack(() => ({
-      enabled: ctx.enabled(),
-      next_daily_run_at: ctx.nextDailyRunAt(),
-      last_plan: ctx.state.last_plan,
-      vetoes: ctx.state.vetoes,
-      guard: ctx.state.guard,
-      last_error: ctx.state.last_error,
-      last_settlement: ctx.state.last_settlement,
-      owned_selling_windows: Object.keys(ctx.state.owned_entries.selling).length,
-      owned_buying_windows: Object.keys(ctx.state.owned_entries.buying).length,
-      owned_entries: ctx.state.owned_entries,
-      ...extra,
-    }))
+    untrack(() => {
+      const config = ctx.config();
+      return {
+        enabled: ctx.enabled(),
+        next_daily_run_at: ctx.nextDailyRunAt(),
+        last_plan: ctx.state.last_plan,
+        vetoes: ctx.state.vetoes,
+        guard: ctx.state.guard,
+        last_error: ctx.state.last_error,
+        last_settlement: ctx.state.last_settlement,
+        owned_selling_windows: Object.keys(ownedNotEnded.selling).length,
+        owned_buying_windows: Object.keys(ownedNotEnded.buying).length,
+        owned_entries: ctx.state.owned_entries,
+        finished_windows: finishedWindows(
+          ctx.state,
+          { selling: config.scheduled_power_selling.schedule, buying: config.scheduled_power_buying.schedule },
+          // Only a boolean true counts, as holdEnabledKnob (without its warning on every status refresh)
+          config.automatic_trading.hold_enabled === true,
+          nowMs
+        ),
+        ...extra,
+      };
+    })
   );
 }
