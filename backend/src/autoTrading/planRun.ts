@@ -12,7 +12,7 @@ import { type AutoTraderState, saveAutoTraderState } from "./autoTraderState.ts"
 import { captureForecastLog } from "./tradingPerformance.ts";
 import { projectWithFixedWindows } from "./planner.ts";
 import { activeOwnedEntries, applyPlan, reconcileOwnership } from "./scheduleOwnership.ts";
-import { buildPlannerInput, ownedEntriesAsWindows } from "./plannerInputs.ts";
+import { buildPlannerInput, withOwnedWindowsFixed } from "./plannerInputs.ts";
 import { replanAroundRunningWindows } from "./replanAroundRunningWindows.ts";
 import { plannerKnobsFromConfig } from "./plannerKnobs.ts";
 import { expectedSpotForPlan } from "./expectedSpot.ts";
@@ -95,11 +95,7 @@ export async function runPlan(ctx: TraderCtx, options: RunPlanOptions): Promise<
 
       if (gainGateSek !== undefined) {
         // What would the windows currently in the config earn under the same live conditions?
-        const existing = projectWithFixedWindows({
-          ...input,
-          fixedSells: [...input.fixedSells, ...ownedEntriesAsWindows(ctx.state.owned_entries.selling, "power_watts")],
-          fixedBuys: [...input.fixedBuys, ...ownedEntriesAsWindows(ctx.state.owned_entries.buying, "charging_power")],
-        });
+        const existing = projectWithFixedWindows(withOwnedWindowsFixed(input, ctx.state.owned_entries));
         // The value the planner maximises: cash plus, with a terminal value, the energy left at plan end
         const gain =
           result.projection.estimatedRevenueSek +

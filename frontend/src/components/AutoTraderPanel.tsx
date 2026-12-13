@@ -1,11 +1,12 @@
-import { createSignal, For, getOwner, Show } from "solid-js";
+import { createMemo, createSignal, For, getOwner, Show } from "solid-js";
 import { getBackendSyncedSignal, sendBackendAction } from "~/helpers/getBackendSyncedSignal";
 import { showToastWithMessage } from "~/helpers/showToastWithMessage";
 import { useWebSocket } from "~/components/WebSocketProvider";
 import { configSet } from "~/helpers/configPatches";
 import { useConfigPatcher } from "~/helpers/useConfigPatcher";
-import { formatKwh, formatSek, formatShortDateTime } from "~/helpers/format";
+import { formatKwh, formatSek, formatShortDateTime, useNowMs } from "~/helpers/format";
 import { expectedSpotText } from "~/helpers/expectedSpotText";
+import { traderPanelWindows } from "~/helpers/traderPanelWindows";
 import type { WsAction } from "../../../backend/src/wsContract.types";
 
 const fmtTime = (iso: string | undefined) => (iso ? formatShortDateTime(iso) : "—");
@@ -17,8 +18,15 @@ export function AutoTraderPanel() {
   const owner = getOwner()!;
   const [busy, setBusy] = createSignal(false);
   const { sendPatch } = useConfigPatcher();
+  const now = useNowMs(30_000);
 
   const tradingConfig = () => config()?.automatic_trading;
+  // The trader's windows that ended in the last day (greyed), then the last plan's still to come
+  const panelWindows = createMemo(() => {
+    const currentStatus = status();
+    return currentStatus ? traderPanelWindows(currentStatus, now()) : [];
+  });
+  const anyWindowAhead = () => panelWindows().some(window => !window.ended);
 
   const runAction = async (action: WsAction, formatResult: (result: string) => string) => {
     setBusy(true);
@@ -43,7 +51,7 @@ export function AutoTraderPanel() {
             ? `Enabled — plans daily at ${tradingConfig()?.plan_at_local_time ?? "13:10"} when day-ahead prices publish. Next run: ${fmtTime(status()!.next_daily_run_at)}.`
             : "Disabled — the planner writes nothing until enabled."}
           {
-            " Windows it creates appear in the schedules below and can be edited or deleted freely — edited windows become yours and are planned around; deleting one blocks trading in that time range."
+            " Windows it creates appear in the schedules below and can be edited or deleted freely — edited windows become yours and are planned around; deleting one blocks trading in that time range. Windows that have ended stay listed for a day."
           }
         </p>
 
@@ -62,7 +70,7 @@ export function AutoTraderPanel() {
               <Show when={plan().expected_spot}>
                 {expectedSpot => <p class="buy-sell-config__meta">{expectedSpotText(expectedSpot())}</p>}
               </Show>
-              <Show when={plan().windows.length} fallback={<p class="buy-sell-config__hint">No windows planned.</p>}>
+              <Show when={panelWindows().length} fallback={<p class="buy-sell-config__hint">No windows planned.</p>}>
                 <div class="buy-sell-config__table-wrap">
                   <table class="buy-sell-config__table">
                     <thead>
@@ -74,21 +82,26 @@ export function AutoTraderPanel() {
                       </tr>
                     </thead>
                     <tbody>
-                      <For each={plan().windows}>
-                        {w => (
-                          <tr>
-                            <td>{w.kind === "sell" ? "Sell" : w.hold ? "Hold" : "Buy"}</td>
+                      <For each={panelWindows()}>
+                        {window => (
+                          <tr classList={{ "buy-sell-config__row--ended": window.ended }}>
                             <td>
-                              {fmtTime(w.start)} → {fmtTime(w.end)}
+                              {`${window.kind === "sell" ? "Sell" : window.hold ? "Hold" : "Buy"}${window.ended ? " · ended" : ""}`}
                             </td>
-                            <td>{w.watts} W</td>
-                            <td>{w.reason}</td>
+                            <td>
+                              {fmtTime(window.start)} → {fmtTime(window.end)}
+                            </td>
+                            <td>{window.watts} W</td>
+                            <td>{window.reason || "—"}</td>
                           </tr>
                         )}
                       </For>
                     </tbody>
                   </table>
                 </div>
+                <Show when={!anyWindowAhead()}>
+                  <p class="buy-sell-config__hint">No windows planned ahead.</p>
+                </Show>
               </Show>
               <Show when={plan().notes.length}>
                 <p class="buy-sell-config__meta">{plan().notes.join(" · ")}</p>

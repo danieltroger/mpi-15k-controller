@@ -17,9 +17,10 @@ import { fetchElpatronForecast } from "./elpatronForecast.ts";
 import { plannerKnobsFromConfig } from "./plannerKnobs.ts";
 import { sellScheduleWindows } from "./sellScheduleWindows.ts";
 import { freshMeasuredFeedInW, MEASURED_FEED_IN_MAX_AGE_MS } from "./measuredFeedIn.ts";
-import { entriesEqual } from "./scheduleOwnership.ts";
+import { entriesEqual, ownedEntriesNotEnded } from "./scheduleOwnership.ts";
 import type { ExpectedSpotEstimate, FixedWindow, PlannerInput } from "./planner.types.ts";
 import type { MqttValue } from "../sharedTypes.ts";
+import type { AutoTraderState } from "./autoTraderState.types.ts";
 import type { TraderCtx } from "./traderContext.ts";
 
 /**
@@ -149,4 +150,23 @@ export function ownedEntriesAsWindows(
     endMs: +new Date(entry.end_time),
     watts: Number((entry as Record<string, unknown>)[powerKey]),
   }));
+}
+
+/**
+ * The input with our schedule entries as fixed windows: what the opportunistic re-plan's gain gate projects
+ * the written schedule to earn. Only entries that haven't ended at input.nowMs. One that has stays in the
+ * schedule for a day, and it must count on neither side of the comparison: the fresh plan doesn't have it,
+ * and buildSlots' first slot starts at the current quarter, so one that ended earlier in that quarter (the
+ * guard's one-minute stub) would be simulated as running on through the rest of it.
+ */
+export function withOwnedWindowsFixed(
+  input: PlannerInput,
+  ownedEntries: AutoTraderState["owned_entries"]
+): PlannerInput {
+  const notEnded = ownedEntriesNotEnded(ownedEntries, input.nowMs);
+  return {
+    ...input,
+    fixedSells: [...input.fixedSells, ...ownedEntriesAsWindows(notEnded.selling, "power_watts")],
+    fixedBuys: [...input.fixedBuys, ...ownedEntriesAsWindows(notEnded.buying, "charging_power")],
+  };
 }

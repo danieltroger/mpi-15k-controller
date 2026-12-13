@@ -32,7 +32,12 @@ const ctx: TraderCtx = {
   enabled: () => false,
   nextDailyRunAt: () => undefined,
   setStatus: () => {},
-  state: { owned_entries: { selling: {}, buying: {} }, vetoes: [], forecast_log: {} },
+  state: {
+    owned_entries: { selling: {}, buying: {} },
+    owned_window_reasons: { selling: {}, buying: {} },
+    vetoes: [],
+    forecast_log: {},
+  },
   flags: {
     stateLoaded: true,
     planInFlight: false,

@@ -193,7 +193,12 @@ const KETTLE_WATTS = 2000;
       schedule: { [EV_KEY]: { end_time: new Date(EV_WINDOW.endMs).toISOString(), charging_power: EV_WINDOW.watts } },
     },
   };
-  const state: AutoTraderState = { owned_entries: { selling: {}, buying: {} }, vetoes: [], forecast_log: {} };
+  const state: AutoTraderState = {
+    owned_entries: { selling: {}, buying: {} },
+    owned_window_reasons: { selling: {}, buying: {} },
+    vetoes: [],
+    forecast_log: {},
+  };
   const ctx = {
     state,
     setConfig: ((update: (previous: Config) => Config) => {
