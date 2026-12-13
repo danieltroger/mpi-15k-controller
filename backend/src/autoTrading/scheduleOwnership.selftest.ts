@@ -20,11 +20,11 @@ import {
   type ScheduleOwnershipContext,
   stubActiveSellWindows,
 } from "./scheduleOwnership.ts";
-import { ENDED_ENTRY_RETENTION_MS, finishedWindows } from "./finishedWindows.ts";
+import { ENDED_ENTRY_RETENTION_MS, finishedWindows, type TradingSchedules } from "./finishedWindows.ts";
 import { EMPTY_STATE, stateFromParsedFile } from "./autoTraderState.ts";
 import { baseKnobs, check, finishSelftest, HOUR_MS, mkPrices, testDayStartMs } from "./plannerSelftestFixtures.ts";
 import type { Config } from "../config/config.types.ts";
-import type { AutoTraderState } from "./autoTraderState.types.ts";
+import type { AutoTraderState, FinishedWindow } from "./autoTraderState.types.ts";
 import type { PlannedWindow, PlannerInput } from "./planner.types.ts";
 import type { TraderCtx } from "./traderContext.ts";
 
@@ -62,7 +62,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
     trader.config().scheduled_power_buying.schedule[keyOf(secondDripBuy)]?.end_time === isoAt(7, 30) &&
       trader.ctx.state.owned_window_reasons.buying[keyOf(secondDripBuy)]?.reason === secondDripBuy.reason
   );
-  const listed = finishedWindows(trader.ctx.state, SEVEN_O_FIVE_MS);
+  const listed = listedFinished(trader, SEVEN_O_FIVE_MS);
   check(
     "the status lists the ended drip buy with start, end, watts, kind and reason",
     isDeepStrictEqual(listed, [
@@ -78,7 +78,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
   const restarted = stateFromParsedFile(JSON.parse(JSON.stringify(trader.ctx.state)));
   check(
     "a restart (the state file written and read back) lists the same ended window with its reason",
-    isDeepStrictEqual(finishedWindows(restarted, SEVEN_O_FIVE_MS), listed)
+    isDeepStrictEqual(finishedWindows(restarted, schedulesOf(trader.config()), false, SEVEN_O_FIVE_MS), listed)
   );
 }
 
@@ -110,7 +110,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
   );
   check(
     "a running window isn't listed as ended",
-    !finishedWindows(trader.ctx.state, SEVEN_O_FIVE_MS).some(window => window.start === keyOf(runningSell))
+    !listedFinished(trader, SEVEN_O_FIVE_MS).some(window => window.start === keyOf(runningSell))
   );
 }
 
@@ -130,7 +130,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
   );
   check(
     "the status lists it with the stub's end and the reason it was planned for",
-    finishedWindows(trader.ctx.state, SEVEN_O_FIVE_MS).some(
+    listedFinished(trader, SEVEN_O_FIVE_MS).some(
       window => window.start === keyOf(runningSell) && window.end === stubEnd && window.reason === runningSell.reason
     )
   );
@@ -208,7 +208,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
   );
   check(
     "…and the status no longer lists it",
-    !finishedWindows(trader.ctx.state, laterMs).some(window => window.start === keyOf(dripBuy))
+    !listedFinished(trader, laterMs).some(window => window.start === keyOf(dripBuy))
   );
 }
 {
@@ -256,7 +256,7 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
   check(
     "the next plan leaves it as the user wrote it and doesn't list it as the trader's",
     isDeepStrictEqual(trader.config().scheduled_power_buying.schedule[dripKey], editedEntry) &&
-      !finishedWindows(trader.ctx.state, SEVEN_O_FIVE_MS).some(window => window.start === dripKey)
+      !listedFinished(trader, SEVEN_O_FIVE_MS).some(window => window.start === dripKey)
   );
 }
 {
@@ -291,6 +291,87 @@ const secondDripBuy = plannedWindow("buy", at(7, 15), at(7, 30), 15000, "second 
     "deleting the 20:00 night buy, still to come, vetoes buying there as before",
     trader.ctx.state.vetoes.some(veto => veto.start === keyOf(nightBuy) && veto.kind === "buy")
   );
+}
+{
+  // The review's case: an ended entry of ours overlapping a running one the user deletes is no reshape.
+  // The guard stubs the 06:45 sell at 07:00 (to 07:01), its re-plan carries it on at 07:00–08:00 under its own
+  // key, a plan at 07:20 keeps that running, and at 07:30 the user deletes it
+  const trader = afterSixOFivePlan();
+  const carriedOnSell = plannedWindow("sell", at(7, 0), at(8, 0), 15000, "sell on through the peak");
+  stubActiveSellWindows(trader.ctx, at(7, 0));
+  applyPlan(trader.ctx, [carriedOnSell], [], activeOwnedEntries(trader.ctx, at(7, 0) + 30_000), at(7, 0) + 30_000);
+  applyPlan(trader.ctx, [], [], activeOwnedEntries(trader.ctx, at(7, 20)), at(7, 20));
+  check(
+    "(set-up: the ended stub, 06:45–07:01, is still ours and overlaps the 07:00 sell)",
+    trader.ctx.state.owned_entries.selling[keyOf(runningSell)]?.end_time === isoAt(7, 1) &&
+      keyOf(carriedOnSell) in trader.ctx.state.owned_entries.selling
+  );
+  deleteSellEntry(trader, keyOf(carriedOnSell));
+  reconcileOwnership(trader.ctx, trader.config(), at(7, 30));
+  check(
+    "the user deleting the running 07:00 sell vetoes selling 07:00–08:00, as on main",
+    trader.ctx.state.vetoes.some(
+      veto => veto.kind === "sell" && veto.start === keyOf(carriedOnSell) && veto.end === isoAt(8, 0)
+    ),
+    `(${JSON.stringify(trader.ctx.state.vetoes)})`
+  );
+}
+{
+  // …while an entry of the user's own over the range is still a reshape, as before
+  const trader = afterSixOFivePlan();
+  deleteSellEntry(trader, keyOf(eveningSell));
+  trader.ctx.setConfig(previous => ({
+    ...previous,
+    scheduled_power_selling: {
+      ...previous.scheduled_power_selling,
+      schedule: {
+        ...previous.scheduled_power_selling.schedule,
+        [isoAt(18, 30)]: { end_time: isoAt(19, 30), power_watts: 8000 },
+      },
+    },
+  }));
+  reconcileOwnership(trader.ctx, trader.config(), SEVEN_O_FIVE_MS);
+  check(
+    "the user replacing the 18:00 sell with their own 18:30 one is a reshape: no veto",
+    !trader.ctx.state.vetoes.some(veto => veto.kind === "sell")
+  );
+}
+
+// ---------- The status lists only what the schedule still holds as ours ----------
+{
+  const trader = afterSixOFivePlan();
+  applyPlan(trader.ctx, [eveningSell], [secondDripBuy], undefined, SEVEN_O_FIVE_MS);
+  const laterMs = at(8, 0);
+  // Before any reconcile: the ownership record still has both
+  setBuyEntry(trader, keyOf(dripBuy), { end_time: isoAt(6, 30), charging_power: 5000 });
+  trader.ctx.setConfig(previous => {
+    const buying = { ...previous.scheduled_power_buying.schedule };
+    delete buying[keyOf(secondDripBuy)];
+    return { ...previous, scheduled_power_buying: { ...previous.scheduled_power_buying, schedule: buying } };
+  });
+  check(
+    "an ended window the user edited or deleted isn't listed, though the ownership hasn't caught up yet",
+    keyOf(dripBuy) in trader.ctx.state.owned_entries.buying &&
+      keyOf(secondDripBuy) in trader.ctx.state.owned_entries.buying &&
+      listedFinished(trader, laterMs).length === 0,
+    `(${JSON.stringify(listedFinished(trader, laterMs))})`
+  );
+}
+{
+  // An ended 100 W buy of ours with no reason recorded (written before reasons were kept)
+  const holdKey = isoAt(2, 0);
+  const holdEntry = { end_time: isoAt(5, 0), charging_power: 100 };
+  const trader = scheduleHarness({ buying: { [holdKey]: holdEntry } });
+  trader.ctx.state.owned_entries.buying[holdKey] = holdEntry;
+  const schedules = schedulesOf(trader.config());
+  const listedWith = (holdEnabled: boolean) => finishedWindows(trader.ctx.state, schedules, holdEnabled, SIX_O_FIVE_MS);
+  check(
+    "without a recorded reason, an ended 100 W buy is a hold while hold_enabled is on, as the runtime tells one",
+    listedWith(true)[0]?.hold === true && listedWith(false)[0]?.hold === undefined,
+    `(${JSON.stringify(listedWith(true))})`
+  );
+  trader.ctx.state.owned_window_reasons.buying[holdKey] = { reason: "a slow charge" };
+  check("a recorded reason's own hold flag wins (none here: a buy)", listedWith(true)[0]?.hold === undefined);
 }
 
 // ---------- The reserve guard's fallback, applyPlan(ctx, [], [], keep) ----------
@@ -445,6 +526,24 @@ function scheduleHarness({ buying = {} }: { buying?: Config["scheduled_power_buy
     config = update(config);
   };
   return { ctx: { state, setConfig: setConfig as unknown as TraderCtx["setConfig"] }, config: () => config };
+}
+
+/** What refreshStatus publishes as finished_windows for this trader, hold_enabled off */
+function listedFinished(trader: ReturnType<typeof scheduleHarness>, nowMs: number): FinishedWindow[] {
+  return finishedWindows(trader.ctx.state, schedulesOf(trader.config()), false, nowMs);
+}
+
+function schedulesOf(config: Config): TradingSchedules {
+  return { selling: config.scheduled_power_selling.schedule, buying: config.scheduled_power_buying.schedule };
+}
+
+/** The user deletes this sell entry (the config page's patch, in effect) */
+function deleteSellEntry(trader: ReturnType<typeof scheduleHarness>, key: string) {
+  trader.ctx.setConfig(previous => {
+    const selling = { ...previous.scheduled_power_selling.schedule };
+    delete selling[key];
+    return { ...previous, scheduled_power_selling: { ...previous.scheduled_power_selling, schedule: selling } };
+  });
 }
 
 /** The user writes this buy entry (the config page's patch, in effect) */

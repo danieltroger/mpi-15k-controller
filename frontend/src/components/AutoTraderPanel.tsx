@@ -21,10 +21,11 @@ export function AutoTraderPanel() {
   const now = useNowMs(30_000);
 
   const tradingConfig = () => config()?.automatic_trading;
-  // The trader's windows that ended in the last day (greyed), then the last plan's still to come
+  // The trader's windows that ended in the last day and are still its own in the schedule (greyed), then the
+  // last plan's still to come
   const panelWindows = createMemo(() => {
     const currentStatus = status();
-    return currentStatus ? traderPanelWindows(currentStatus, now()) : [];
+    return currentStatus ? traderPanelWindows(currentStatus, config(), now()) : [];
   });
   const anyWindowAhead = () => panelWindows().some(window => !window.ended);
 

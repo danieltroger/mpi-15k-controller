@@ -361,10 +361,11 @@ function BuySellFormInner(props: { getConfig: Accessor<Config> }) {
       <section class="buy-sell-config__section" aria-labelledby="schedule-heading">
         <h2 id="schedule-heading">Schedule</h2>
         <p class="buy-sell-config__hint">
-          Everything the controller will do, in order. Rows with a
+          Everything the controller will do, in order, and what ended in the last day. Rows with a
           <span class="buy-sell-config__kind-inline">⚡ planned</span>
           badge were written by the auto-trader — edit or delete them freely: an edited window becomes yours and is
-          planned around; deleting one blocks trading in that time range until unblocked.
+          planned around; deleting one that hasn't ended yet blocks trading in that time range until unblocked (deleting
+          an ended one only removes the record).
         </p>
         <p class="buy-sell-config__hint">
           To charge the car from the grid without cycling the battery: add a ~100 W buy window for the charging hours

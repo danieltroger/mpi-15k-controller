@@ -22,18 +22,29 @@ type OwnedEntries = AutoTraderState["owned_entries"];
  * - entry present & value-identical → still ours (may be replaced/removed by a new plan)
  * - entry present but value differs → the user edited it: it becomes theirs (fixed window)
  * - entry missing & window not over → the user deleted it: honour a veto for that time range
- *   (unless another entry overlaps the range — then the user merely reshaped the window)
+ *   (unless one of the user's entries overlaps the range — then the user merely reshaped the window;
+ *   an entry of ours there, such as one that ended and stays for a day, is no reshape)
  * - entry missing & window over → the user cleared away one that already ran: no longer ours, no veto
  * The reasons record follows the ownership: an entry that is no longer ours loses its reason.
  */
 export function reconcileOwnership(ctx: ScheduleOwnershipContext, cfg: Config, now: number = Date.now()) {
   const next: OwnedEntries = { selling: {}, buying: {} };
+  const userSellEntries = entriesNotOwned(
+    cfg.scheduled_power_selling.schedule,
+    ctx.state.owned_entries.selling,
+    "power_watts"
+  );
+  const userBuyEntries = entriesNotOwned(
+    cfg.scheduled_power_buying.schedule,
+    ctx.state.owned_entries.buying,
+    "charging_power"
+  );
   for (const [key, owned] of Object.entries(ctx.state.owned_entries.selling)) {
     const inConfig = cfg.scheduled_power_selling.schedule[key];
     if (inConfig && entriesEqual(inConfig, owned, "power_watts")) {
       next.selling[key] = owned;
     } else if (!inConfig && +new Date(owned.end_time) > now) {
-      if (scheduleOverlapsRange(cfg.scheduled_power_selling.schedule, +new Date(key), +new Date(owned.end_time))) {
+      if (scheduleOverlapsRange(userSellEntries, +new Date(key), +new Date(owned.end_time))) {
         logLog("Auto trader: our sell window", key, "was reshaped by the user — theirs now, no veto");
       } else {
         ctx.state.vetoes.push({
@@ -51,7 +62,7 @@ export function reconcileOwnership(ctx: ScheduleOwnershipContext, cfg: Config, n
     if (inConfig && entriesEqual(inConfig, owned, "charging_power")) {
       next.buying[key] = owned;
     } else if (!inConfig && +new Date(owned.end_time) > now) {
-      if (scheduleOverlapsRange(cfg.scheduled_power_buying.schedule, +new Date(key), +new Date(owned.end_time))) {
+      if (scheduleOverlapsRange(userBuyEntries, +new Date(key), +new Date(owned.end_time))) {
         logLog("Auto trader: our buy window", key, "was reshaped by the user — theirs now, no veto");
       } else {
         ctx.state.vetoes.push({
@@ -226,6 +237,15 @@ function pickEntries<EntryType extends { end_time: string }>(
   keep: (key: string, entry: EntryType) => boolean
 ): Record<string, EntryType> {
   return Object.fromEntries(Object.entries(entries).filter(([key, entry]) => keep(key, entry)));
+}
+
+/** The schedule's entries that aren't ours (no value-identical entry in the ownership record): the user's */
+function entriesNotOwned<EntryType extends { end_time: string } & Record<string, unknown>>(
+  schedule: Record<string, EntryType>,
+  owned: Record<string, { end_time: string } & Record<string, unknown>>,
+  powerKey: "power_watts" | "charging_power"
+): Record<string, EntryType> {
+  return pickEntries(schedule, (key, entry) => !(owned[key] && entriesEqual(entry, owned[key], powerKey)));
 }
 
 /** Schedule serialized with sorted keys — insertion order must not defeat equality checks. */
