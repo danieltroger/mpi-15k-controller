@@ -38,6 +38,17 @@ import type { PlannerInput, PlannerKnobs } from "./planner.types.ts";
     "…and start only where 60 min are left before it (up to the 00:45 quarter)",
     allOf(gaps.entryAllowed, 0, 1, true) && allOf(gaps.entryAllowed, 1, 2, false)
   );
+  // A 15 min lead reconnects at 01:45, exactly 60 min after the 00:45 quarter starts
+  const exactly = gapsFor(
+    nightInput({
+      fixedBuys: [window(2, 3, 9000)],
+      knobs: knobsWith({ ...AUTO_ON, reconnect_before_window_minutes: 15 }),
+    })
+  );
+  check(
+    "…exactly 60 min is enough, as for the live switch",
+    exactly.entryAllowed[slotAt(0.75)] === true && exactly.entryAllowed[slotAt(1)] === false
+  );
   check("the window's own quarters are on the grid", allOf(gaps.offGridHours, 2, 3, 0));
   check("after the last window: free and enterable to the end", allOf(gaps.entryAllowed, 3, 12, true));
 

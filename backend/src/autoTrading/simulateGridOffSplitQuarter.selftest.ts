@@ -2,8 +2,8 @@
  * Self-test of the quarter a reconnect falls inside (simulateGridOff.ts, simulate.ts): off the grid until the
  * reconnect, an ordinary idle quarter on it after. The energy balance and the night feed's credit by hand; leads of
  * 1, 1.5, 4, 15 (exactly on a quarter's boundary) and 20 min; the current quarter counted from now; the meter's terms at
- * the feed's real power, not its mean over the quarter; a battery that fills up in it; a sell after it; and the
- * property behind it all: cutting the slots at the reconnects changes nothing.
+ * the feed's real power, not its mean over the quarter; a battery that fills up or runs empty in it; a sell after it;
+ * and the property behind it all: cutting the slots at the reconnects changes nothing.
  * Run from backend/ with:
  *   yarn node src/autoTrading/simulateGridOffSplitQuarter.selftest.ts
  */
@@ -191,6 +191,46 @@ function drainedWh(result: SimResult, slotIndex: number): number {
     "…metered as a flow over the whole quarter, not squeezed into the minute after the reconnect",
     near(split.revenueSek, onGrid.revenueSek, 0.02),
     `${split.revenueSek.toFixed(4)} / ${onGrid.revenueSek.toFixed(4)} SEK`
+  );
+
+  // 8 % in the 10 kWh battery at 01:45, no feed: 11 min at 4000 + 500 − 200 W and 4 min at 4500 W ask 1088.33 Wh, a mean
+  // of 4353.33 W. The 500 Wh above the 3 % emergency floor give 465 Wh AC, so 623.33 Wh (2493.33 W) come from the grid.
+  // The meter counts its pass-through terms at that demand for the importing share of the quarter. The window is a
+  // hold, which takes no meter correction, so the calibration changes nothing else
+  const emptying = (rest: Partial<PlannerKnobs>) => {
+    const input = nightInput({
+      nowMs: at(1.75),
+      socPercent: 8,
+      houseLoadWattsAt: () => 4000,
+      parasiticWatts: 500,
+      fixedBuys: [window(2, 2.25, 100)],
+      prices: mkPrices(2.25, () => 1),
+      knobs: knobsWith(
+        {
+          ...AUTO_ON,
+          reconnect_before_window_minutes: 4,
+          auto_min_off_minutes: 1,
+          min_soc_percent: 5,
+          switch_on_soc_margin_percent: 1,
+        },
+        { hold_enabled: true, baseline_feed_watts: 0, grid_off_saving_watts: 200, ...rest }
+      ),
+    });
+    const slots = buildSlots(input);
+    const zeros = new Array<number>(slots.length).fill(0);
+    return simulate(input, slots, zeros, [...zeros], { tailSpot: 1, endEnergySekPerKwh: 1 });
+  };
+  const empty = emptying(calibrated);
+  const { import_draw_pass_through_watts, import_watts_per_kw_squared } = DEFAULT_METER_CALIBRATION;
+  const meterExtraW =
+    (2493.3333333 / 4353.3333333) * (import_draw_pass_through_watts + import_watts_per_kw_squared * 4.3533333333 ** 2);
+  const importSekPerKwh = (1 + baseKnobs.buy_surcharges_sek_per_kwh) * baseKnobs.vat_multiplier;
+  check(
+    "a battery that runs empty in the split quarter: the meter's extra follows the quarter's mean demand",
+    near(empty.offGridHours, 11 * MINUTE_H) &&
+      near(empty.shortfallImportWh, 623.3333333, 1e-6) &&
+      near(emptying({}).revenueSek - empty.revenueSek, ((meterExtraW * 0.25) / 1000) * importSekPerKwh, 1e-9),
+    `${meterExtraW.toFixed(3)} W, ${empty.shortfallImportWh.toFixed(3)} Wh from the grid`
   );
 
   // The grid is back before the sell, and the night feed with it: the sell climbs from there whatever the lead
