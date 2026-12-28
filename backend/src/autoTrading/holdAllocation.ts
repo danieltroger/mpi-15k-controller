@@ -22,8 +22,9 @@ import type { AllocationContext, SimResult } from "./planner.types.ts";
 /**
  * Simulations the hold pass may spend, as a block search its 400 (blockBuying.ts): a guard, not a tunable.
  * The pass tries each dark priced quarter once (≤ ~140 over a 35 h horizon) plus a bridge per gap, and with what
- * that leaves the runs (~100, holdRunSearch.ts), so the budget only binds on an unusually long horizon; the pi
- * Zero 2 W plans on the event loop the inverter comms share. A cut-short pass says so in the plan notes.
+ * that leaves the runs (~100, holdRunSearch.ts). So the budget rarely binds: on an unusually long horizon, and in
+ * 0.4 % of random plans with at most 35 h of prices, which lost nothing by it. The pi Zero 2 W plans on the event loop
+ * the inverter comms share. A cut-short pass says so in the plan notes.
  */
 const HOLD_PASS_TRIALS = 400;
 /**

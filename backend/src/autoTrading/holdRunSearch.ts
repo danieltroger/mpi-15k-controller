@@ -37,8 +37,8 @@ export function acceptHoldRuns(pass: HoldPass) {
 }
 
 /**
- * Holds growth's quarters one after another and keeps as many as net the most beyond the margin, less what doesn't pay
- * in between (dropLosingStretches). Returns whether any did; pass.current is the plan with them then.
+ * Holds growth's quarters one after another and keeps as many as net the most beyond the margin, less the stretches
+ * that lost on the way (dropLosingStretches). Returns whether any did; pass.current is the plan with them then.
  */
 function holdBestRun(pass: HoldPass, growth: number[]): boolean {
   const { input, slots, sellW, buyW, valuation, feasibleVsBase } = pass.context;
@@ -76,10 +76,12 @@ function holdBestRun(pass: HoldPass, growth: number[]): boolean {
 }
 
 /**
- * Takes the quarters that don't pay for themselves out of a run again: growing past them can pay when cheap ones lie
- * behind, but they don't have to stay. Each stretch of neighbouring quarters that lost, margin included, when they
- * joined is tried without, whole and in one simulation. One in the middle of the run stays when splitting the window
- * there costs more than holding through.
+ * Tries a run without the stretches that lost when they joined, margin included: growing past them can pay when cheap
+ * quarters lie behind, but they don't have to stay. Each stretch is tried once, whole and in one simulation. One in
+ * the middle of the run stays when splitting the window there costs more than holding through.
+ * A quarter is judged only by what it added when it joined, and later ones can make it useless (a buy that fills the
+ * battery anyway), so a run can still hold a stretch that loses a little: at the live settings in 34 of 600 plans, by
+ * at most 0.46 SEK (16 of 600 before there were runs). The run as a whole always gains.
  */
 function dropLosingStretches(pass: HoldPass, run: number[], netAddedSek: ReadonlyMap<number, number>) {
   const { input, slots, sellW, buyW, valuation, feasibleVsBase } = pass.context;

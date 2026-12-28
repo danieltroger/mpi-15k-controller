@@ -1,9 +1,9 @@
 /**
  * Self-test of the hold pass's run search (holdRunSearch.ts): the 2026-12-28 night, where with automatic grid-off no
- * quarter paid for a window of its own but the cheap stretch did; dear quarters inside a run come out again unless
- * the window has to go through them; user windows, vetoes and price-feed gaps end a run; and on random plans the pass is
- * never worth less than its quarter-by-quarter search alone (what it was before the runs), within its budget and by
- * the same rules. Run from backend/ with:
+ * quarter paid for a window of its own but the cheap stretch did; dear hours a run grew past come out again unless the
+ * window has to go through them; a run never breaches the reserve further than not trading; user windows, vetoes and
+ * price-feed gaps end a run; and on random plans the pass is never worth less than its quarter-by-quarter search alone
+ * (what it was before the runs), within its budget and by the same rules. Run from backend/ with:
  *   yarn node src/autoTrading/holdRunSearch.selftest.ts
  */
 import { allocateHolds, holdQuarterByQuarter } from "./holdAllocation.ts";
@@ -75,8 +75,9 @@ const PASS_TRIALS = 400;
     hour >= fromHour && hour < toHour ? spot : undefined;
   const longHill = heldBy(cheapNight(noBridge, { spotAt: hill(26, 28, 0.8) }));
   check("a dear stretch of 2 h: a window on each side of it", longHill === "24.00–26.00, 28.00–30.00", `(${longHill})`);
-  // Cheap enough on both sides that growing past the dear hours pays, but a window of its own beyond them pays more
-  const overHill = heldBy(cheapNight(noBridge, { nightSpot: 0.08, spotAt: hill(26, 27.5, 0.6) }));
+  // Growing past the dear hours pays, but a window of its own beyond them pays more. They do gain a little, less than
+  // the margin on what they draw, so only counting the margin takes them out
+  const overHill = heldBy(cheapNight(noBridge, { spotAt: hill(26, 27.5, 0.43) }));
   check("dear hours a run grew past come out again", overHill === "24.00–26.00, 27.50–30.00", `(${overHill})`);
   const smallHill = heldBy(cheapNight(noBridge, { spotAt: hill(27, 27.25, 0.36) }));
   check(
@@ -94,6 +95,17 @@ const PASS_TRIALS = 400;
     split === "24.00–27.00, 27.25–30.00" && bridged === "24.00–30.00",
     `(${split} without bridging, ${bridged} with)`
   );
+  // A tolerance far above what the night gains: bridging a very dear quarter would cost more than the runs brought in
+  const costlyBridge = passFor(
+    cheapNight({ fragmentation_tolerance_sek_per_window: 5 }, { spotAt: hill(27, 27.25, 10) })
+  );
+  const bridgedPlan = allocateHolds(costlyBridge.context, costlyBridge.current).result;
+  check(
+    "bridging after the runs never costs more than they gained, whatever the tolerance",
+    describeRuns(costlyBridge.context) === "24.00–27.00, 27.25–30.00" &&
+      bridgedPlan.revenueSek > costlyBridge.current.revenueSek,
+    `(${describeRuns(costlyBridge.context)}, ${(bridgedPlan.revenueSek - costlyBridge.current.revenueSek).toFixed(2)} SEK)`
+  );
 }
 
 // ---------- Holds the quarter-by-quarter search left more than auto_min_off_minutes apart ----------
@@ -110,6 +122,24 @@ const PASS_TRIALS = 400;
     apart.split(", ").length === 3 && joined === "24.00–30.00",
     `(${apart} → ${joined})`
   );
+}
+
+// ---------- The reserve floor and the budget ----------
+{
+  // An empty battery and a hold that takes 40 W out of it: cheaper than idling, which imports the night feed too, but
+  // every quarter drains the battery further below the floor than not trading at all
+  const empty = passFor({ ...cheapNight({ hold_net_dc_in_watts: -40 }), socPercent: 5 });
+  const emptyResult = allocateHolds(empty.context, empty.current).result;
+  check(
+    "a run that would breach the reserve further than without trades isn't held",
+    empty.context.feasibleVsBase(emptyResult) && holdRuns(empty.context).length === 0,
+    `(${describeRuns(empty.context)}, breach ${empty.current.violationWh.toFixed(0)} → ${emptyResult.violationWh.toFixed(0)} Wh·slots)`
+  );
+  // No quarter pays, so nothing is left to search once the growth over the only stretch was cut short
+  const outOfBudget = passFor(cheapNight({}, { nightSpot: 0.6 }));
+  outOfBudget.trialsLeft = 3;
+  acceptHoldRuns(outOfBudget);
+  check("a growth cut short by the budget says so", outOfBudget.budgetCut && outOfBudget.trialsLeft === 0);
 }
 
 // ---------- What ends a run ----------

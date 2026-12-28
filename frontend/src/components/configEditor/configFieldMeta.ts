@@ -494,7 +494,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["automatic_trading", "hold_bridge_minutes"],
         "Hold through gaps up to",
-        `A gap this long or shorter between two holds is held through when that costs at most the fragmentation tolerance per window, so one window replaces two. 0 = never. Applies from the next plan run. ${describePlannerKnobBounds("hold_bridge_minutes")}`,
+        `A gap this long or shorter between two holds is held through even at a loss, up to the fragmentation tolerance per window, so one window replaces two. A gap of any length is held through where that pays the hold margin, whatever this says; 0 = only there. Longer means fewer windows and grid switches for a small cost each. Applies from the next plan run. ${describePlannerKnobBounds("hold_bridge_minutes")}`,
         plannerKnobInput("hold_bridge_minutes")
       ),
       f(
