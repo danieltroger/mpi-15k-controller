@@ -95,7 +95,7 @@ async function runAutoOffChecks(): Promise<void> {
 
 async function runAutoOnChecks(): Promise<void> {
   const fake = await startFakeInverter(["--no-faults", "--initial-hecs", LIVE_HECS_TOKENS]);
-  // A 15-min buy window 40 min out: 30 min off the grid before its reconnect, over auto_min_off_minutes 15
+  // A 15-min buy window 40 min out: 37 min off the grid before its reconnect, over auto_min_off_minutes 15
   const startMs = Date.now();
   const window = buyWindow(startMs + 40 * MINUTE_MS, startMs + 55 * MINUTE_MS);
   const harness = startHarness(
@@ -114,18 +114,18 @@ async function runAutoOnChecks(): Promise<void> {
     receivedSetters(fake.events).every(command => !ENFORCED_SETTER.test(command))
   );
 
-  // The window approaches: 25 min out, then 10 (the lead)
+  // The window approaches: 25 min out, then 3 (the default lead)
   harness.advanceClock(15 * MINUTE_MS);
   await sleep(3_000);
   check(
     "25 min before the window: still 151",
     latestModel(harness) === "151" && count(receivedSetters(fake.events), "^S006DM050") === 0
   );
-  harness.advanceClock(15 * MINUTE_MS);
+  harness.advanceClock(22 * MINUTE_MS);
   await waitFor(() => latestModel(harness) === "050", 30_000);
   const firstOnGridAtMs = Date.now();
   check(
-    "10 min before the window: DM050, read back as 050",
+    "3 min before the window: DM050, read back as 050",
     latestModel(harness) === "050" && count(receivedSetters(fake.events), "^S006DM050") === 1,
     receivedSetters(fake.events).join(",")
   );
@@ -141,7 +141,7 @@ async function runAutoOnChecks(): Promise<void> {
   );
 
   // The window runs: nothing; then it is over
-  harness.advanceClock(15 * MINUTE_MS);
+  harness.advanceClock(8 * MINUTE_MS);
   await sleep(4_000);
   check("while the window runs: no DM151", count(receivedSetters(fake.events), "^S006DM151") === 1);
   const enforcedBeforeSecond = lastCommittedEnforcedIndex(fake.events);

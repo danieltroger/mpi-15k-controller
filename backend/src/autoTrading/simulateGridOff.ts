@@ -2,33 +2,41 @@
  * The planner's model of automatic grid-off (gridOff/autoGridOffDecisions.ts), judged on the candidate schedule a
  * simulation runs (simulate.ts), slot by slot with one boolean carried through its loop, as the runtime carries
  * the switch's request. With grid_off.auto_enabled a quarter is off the grid (Off-Grid III, the grid relay open)
- * when no window is in it (a sell, a buy or a hold, planned or fixed: what simulate's setpoints say) and the next
- * window's reconnect (its start less reconnect_before_window_minutes) comes no earlier than its end, and
+ * from its start up to the next window's reconnect (the window's start less reconnect_before_window_minutes) when
+ * no window is in it (a sell, a buy or a hold, planned or fixed: what simulate's setpoints say) and
  * - on the grid before it, the battery starts it from min_soc_percent + switch_on_soc_margin_percent up to below
  *   auto_resume_soc_percent, with at least auto_min_off_minutes from its start to that reconnect;
  * - off the grid before it, the battery starts it from min_soc_percent up to below auto_full_soc_percent.
- * There the inverter feeds nothing to the grid and draws grid_off_saving_watts less from the battery: the night
- * feed's battery drain stays, since the inverter burns most of what the feed covered itself (the meter counts
- * ~nothing of the feed, simulatedMeterCredit.ts), and the saving is the whole battery-side difference. Off, none
- * of this runs and simulate is exactly the one without it.
+ * A reconnect inside a quarter splits it: off the grid until then, an ordinary idle quarter on the grid after. So a
+ * window costs its lead, not the whole quarter before it. Off the grid the inverter feeds nothing to the grid and
+ * draws grid_off_saving_watts less from the battery: the night feed's battery drain stays, since the inverter burns
+ * most of what the feed covered itself (the meter counts ~nothing of the feed, simulatedMeterCredit.ts), and the
+ * saving is the whole battery-side difference. With auto_enabled off, none of this runs and simulate is exactly the
+ * one without it.
  *
  * Left out: the live switch's own conditions (stale readings, the energy-settings restore, the rate limit, a failed
- * switch), a 0 W fixed window (a slot carries no flag for one), and the switch's state when the plan starts: the
- * plan starts on the grid, so a stretch the runtime is in already is entered at the first quarter the entry band
- * allows (counting less saving, never more).
+ * switch), a 0 W fixed window (a slot carries no flag for one), and two that only count less saving, never more: the
+ * inverter's 60 s grid check after the reconnect is asked for, when the battery still drains as off the grid (~1.5 Wh
+ * a window), and the switch's state when the plan starts (the plan starts on the grid, so a stretch the runtime is in
+ * already is entered at the first quarter the entry rule allows).
  */
 import type { GridOffConfig } from "../config/config.types.ts";
 import type { PlannerInput, PlannerKnobs, SimResult, Slot } from "./planner.types.ts";
 
+const HOUR_MS = 3600_000;
+
 /** Per slot, what the candidate schedule's windows allow (the SOC aside) */
 export type OffGridWindowGaps = {
-  /** No window in the slot, and the next one's reconnect no earlier than its end: off the grid may continue */
-  windowFree: boolean[];
-  /** …and from its start to that reconnect is at least auto_min_off_minutes: off the grid may start here */
+  /**
+   * How long the slot may be off the grid, from its start (slot 0's is nowMs) to the next window's reconnect: its
+   * whole duration when that comes no earlier than its end, 0 with a window in it or the reconnect already due
+   */
+  offGridHours: number[];
+  /** From its start to that reconnect is at least auto_min_off_minutes: off the grid may start here */
   entryAllowed: boolean[];
 };
 
-/** Main: per slot, the windows' part of the rules. Two passes: the next window's start backwards, then the slots. */
+/** Main: per slot, the windows' part of the rules. One pass, backwards, so the next window's reconnect is known. */
 export function offGridWindowGaps(
   input: Pick<PlannerInput, "nowMs" | "knobs">,
   slots: readonly Slot[],
@@ -39,26 +47,21 @@ export function offGridWindowGaps(
   const settings = input.knobs.grid_off;
   const leadMs = settings.reconnect_before_window_minutes * 60_000;
   const minOffMs = settings.auto_min_off_minutes * 60_000;
-  const nextWindowStartMs: number[] = new Array(slots.length);
-  const windowInSlot: boolean[] = new Array(slots.length);
-  let upcomingWindowStartMs = Infinity;
+  const offGridHours: number[] = new Array(slots.length).fill(0);
+  const entryAllowed: boolean[] = new Array(slots.length).fill(false);
+  let reconnectAtMs = Infinity;
   for (let slotIndex = slots.length - 1; slotIndex >= 0; slotIndex--) {
     const slot = slots[slotIndex]!;
-    windowInSlot[slotIndex] = slotHasWindow(slot, sellW[slotIndex] ?? 0, buyW[slotIndex] ?? 0, modelHolds);
-    if (windowInSlot[slotIndex]) upcomingWindowStartMs = slot.startMs;
-    nextWindowStartMs[slotIndex] = upcomingWindowStartMs;
-  }
-  const windowFree: boolean[] = new Array(slots.length);
-  const entryAllowed: boolean[] = new Array(slots.length);
-  for (let slotIndex = 0; slotIndex < slots.length; slotIndex++) {
-    const slot = slots[slotIndex]!;
-    const reconnectAtMs = nextWindowStartMs[slotIndex]! - leadMs;
-    windowFree[slotIndex] = !windowInSlot[slotIndex] && slot.endMs <= reconnectAtMs;
+    if (slotHasWindow(slot, sellW[slotIndex] ?? 0, buyW[slotIndex] ?? 0, modelHolds)) {
+      reconnectAtMs = slot.startMs - leadMs;
+      continue;
+    }
     // Slot 0 starts at nowMs (buildSlots' partial slot): the runtime would judge the stretch from now
-    const startsAtMs = Math.max(slot.startMs, input.nowMs);
-    entryAllowed[slotIndex] = windowFree[slotIndex] && reconnectAtMs - startsAtMs >= minOffMs;
+    const untilReconnectMs = reconnectAtMs - Math.max(slot.startMs, input.nowMs);
+    offGridHours[slotIndex] = reconnectAtMs >= slot.endMs ? slot.durationH : Math.max(0, untilReconnectMs / HOUR_MS);
+    entryAllowed[slotIndex] = untilReconnectMs >= minOffMs;
   }
-  return { windowFree, entryAllowed };
+  return { offGridHours, entryAllowed };
 }
 
 /**
@@ -78,21 +81,25 @@ export function offGridSocBands(settings: GridOffConfig, capacityWh: number): Of
   };
 }
 
-/** Whether slot slotIndex, which the battery starts at socWh, is off the grid, given whether the one before was */
-export function offGridInSlot(
+/**
+ * How long slot slotIndex, which the battery starts at socWh, is off the grid from its start (h, 0 = not at all),
+ * given whether the one before ended off it. The SOC is judged once, at the slot's start.
+ */
+export function offGridHoursInSlot(
   offGridBefore: boolean,
   gaps: OffGridWindowGaps,
   slotIndex: number,
   socWh: number,
   bands: OffGridSocBands
-): boolean {
-  if (!gaps.windowFree[slotIndex]) return false;
-  if (offGridBefore) return socWh >= bands.stayFromWh && socWh < bands.stayBelowWh;
-  return gaps.entryAllowed[slotIndex] === true && socWh >= bands.enterFromWh && socWh < bands.enterBelowWh;
+): number {
+  const offGrid = offGridBefore
+    ? socWh >= bands.stayFromWh && socWh < bands.stayBelowWh
+    : gaps.entryAllowed[slotIndex] === true && socWh >= bands.enterFromWh && socWh < bands.enterBelowWh;
+  return offGrid ? gaps.offGridHours[slotIndex]! : 0;
 }
 
 /**
- * What the battery feeds the inverter's own draw in a quarter off the grid (W): the idle draw and the night feed's
+ * What the battery feeds the inverter's own draw while off the grid (W): the idle draw and the night feed's
  * drain (feedDrainW, what the feed would set there on the grid) less grid_off_saving_watts, never below 0
  */
 export function offGridOwnDrawWatts(parasiticW: number, feedDrainW: number, savingW: number): number {
@@ -104,14 +111,14 @@ export function autoGridOffModelled(knobs: Pick<PlannerKnobs, "grid_off">): bool
   return knobs.grid_off.auto_enabled === true;
 }
 
-/** The plan note on the quarters modelled off the grid, while automatic grid-off is modelled */
+/** The plan note on the time modelled off the grid, while automatic grid-off is modelled */
 export function autoGridOffNote(
   knobs: Pick<PlannerKnobs, "grid_off" | "grid_off_saving_watts">,
   result: Pick<SimResult, "offGridHours">
 ): string | undefined {
   if (!autoGridOffModelled(knobs)) return undefined;
   const settings = knobs.grid_off;
-  return `Automatic grid-off: ${result.offGridHours.toFixed(1)} h modelled off the grid (no night-feed credit there, the battery drains ${knobs.grid_off_saving_watts} W less): idle quarters ${settings.reconnect_before_window_minutes} min clear of any window, switching off from ${settings.min_soc_percent + settings.switch_on_soc_margin_percent} % to below ${settings.auto_resume_soc_percent} % SOC with ${settings.auto_min_off_minutes} min ahead, back on below ${settings.min_soc_percent} % or at ${settings.auto_full_soc_percent} %`;
+  return `Automatic grid-off: ${result.offGridHours.toFixed(1)} h modelled off the grid (no night-feed credit there, the battery drains ${knobs.grid_off_saving_watts} W less): idle time up to ${settings.reconnect_before_window_minutes} min before a window, switching off from ${settings.min_soc_percent + settings.switch_on_soc_margin_percent} % to below ${settings.auto_resume_soc_percent} % SOC with ${settings.auto_min_off_minutes} min ahead, back on below ${settings.min_soc_percent} % or at ${settings.auto_full_soc_percent} %`;
 }
 
 /**

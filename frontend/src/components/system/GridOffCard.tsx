@@ -169,7 +169,7 @@ function AutoGridOffRows(props: { status: AutoGridOffStatus; nowMs: number }) {
         {nextSwitch => (
           <DiagRow
             label="Next switch"
-            value={`${nextSwitch().model === "151" ? "Off the grid" : "Back on the grid"} at ${formatClockTime(
+            value={`${nextSwitch().model === "151" ? "Off the grid" : "Back on the grid"} at ${formatSwitchTime(
               nextSwitch().at
             )} (${formatRelativeTime(props.nowMs, nextSwitch().at)}): ${nextSwitch().why}`}
             title="From the schedule as it stands; the battery can switch it sooner"
@@ -178,6 +178,11 @@ function AutoGridOffRows(props: { status: AutoGridOffStatus; nowMs: number }) {
       </Show>
     </>
   );
+}
+
+/** With seconds where they count: a lead of 1.5 min reconnects at half past the minute */
+function formatSwitchTime(atMs: number): string {
+  return atMs % 60_000 === 0 ? formatClockTime(atMs) : new Date(atMs).toLocaleTimeString("sv-SE");
 }
 
 function describeDesire(status: AutoGridOffStatus): string {

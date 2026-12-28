@@ -180,11 +180,11 @@ function windowStartingIn(harness: Harness, minutes: number) {
   harness.clock.socSampleAtMs = harness.clock.nowMs;
   harness.setConfig({
     ...default_config,
-    scheduled_power_buying: { ...default_config.scheduled_power_buying, schedule: windowStartingIn(harness, 8) },
+    scheduled_power_buying: { ...default_config.scheduled_power_buying, schedule: windowStartingIn(harness, 2) },
   });
   check(
-    "refused 8 min before a buy window",
-    (await refusalOf(harness))?.includes("buy window starts in 8 min") === true
+    "refused 2 min before a buy window (the default lead is 3)",
+    (await refusalOf(harness))?.includes("buy window starts in 2 min") === true
   );
 
   // ---------- guard (b): a window comes within the lead ----------
@@ -193,10 +193,10 @@ function windowStartingIn(harness: Harness, minutes: number) {
   harness.readBack("151");
   harness.setConfig({
     ...default_config,
-    scheduled_power_buying: { ...default_config.scheduled_power_buying, schedule: windowStartingIn(harness, 5) },
+    scheduled_power_buying: { ...default_config.scheduled_power_buying, schedule: windowStartingIn(harness, 1) },
   });
   check(
-    "a buy window added 5 min out switches back at once",
+    "a buy window added 1 min out switches back at once",
     lastCommand(harness) === "DM050" &&
       harness.gridOffSwitch.status().requested_model === "050" &&
       harness.gridOffSwitch.status().last_event?.what.includes("buy window") === true

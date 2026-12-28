@@ -1,7 +1,7 @@
 /**
  * Pure self-test of the grid-off switch: the DM whitelist and its wire format, the DM decode and response
- * shape, the setter's readback confirm, the switch-on preconditions, the guards, the startup fail-safe and
- * the grid_off knobs. No hardware. Run from backend/ with:
+ * shape, the setter's readback confirm, the switch-on preconditions, the guards and the startup fail-safe (the
+ * grid_off knobs: gridOffSettings.selftest.ts). No hardware. Run from backend/ with:
  *   yarn node src/gridOff/gridOff.selftest.ts
  */
 import process from "process";
@@ -21,9 +21,8 @@ import {
   machineModelSetterCommand,
   machineModelSetterRefusal,
 } from "../inverterComms/machineModel.ts";
-import { default_config, mergeWithDefaults } from "../config/config.ts";
-import type { Config, GridOffConfig } from "../config/config.types.ts";
-import { DEFAULT_GRID_OFF_SETTINGS, effectiveGridOffSettings } from "./gridOffSettings.ts";
+import type { GridOffConfig } from "../config/config.types.ts";
+import { DEFAULT_GRID_OFF_SETTINGS } from "./gridOffSettings.ts";
 import {
   FRESH_INVERTER_READING_MAX_AGE_MS,
   type GridOffSituation,
@@ -152,7 +151,8 @@ check("a 050 readback doesn't satisfy DM151", !checkIsSatisfied(dm151Checks[0]!,
 
 // ---------- the switch-on preconditions ----------
 const NOW_MS = Date.parse("2026-11-03T22:00:00Z");
-const settings: GridOffConfig = DEFAULT_GRID_OFF_SETTINGS;
+// The scenarios' times are built on a 10 min lead (the default is shorter)
+const settings: GridOffConfig = { ...DEFAULT_GRID_OFF_SETTINGS, reconnect_before_window_minutes: 10 };
 const quietNight: GridOffSituation = {
   nowMs: NOW_MS,
   soc: 60,
@@ -261,6 +261,21 @@ check(
     { ...settings, reconnect_before_window_minutes: 30 }
   ) !== undefined
 );
+
+{
+  const ninetySeconds: GridOffConfig = { ...settings, reconnect_before_window_minutes: 1.5 };
+  const refusal = switchOffGridRefusal({ ...quietNight, buySchedule: windowAt(80 / 60) }, ninetySeconds);
+  check(
+    "a 1.5 min lead refuses 80 s before a window, and doesn't round that up past the lead",
+    refusal?.includes("starts in 1.4 min") === true &&
+      refusal.includes("within grid_off.reconnect_before_window_minutes 1.5"),
+    refusal
+  );
+  check(
+    "…and allows it 100 s before",
+    switchOffGridRefusal({ ...quietNight, buySchedule: windowAt(100 / 60) }, ninetySeconds) === undefined
+  );
+}
 
 // ---------- the guards while 151 is requested ----------
 const requestedAtMs = NOW_MS - 20 * 60_000;
@@ -441,50 +456,6 @@ check(
   check(
     "an answer clears it",
     afterMachineModelQuery(retryFailure.state, true, NOW_MS).state === INITIAL_MACHINE_MODEL_POLL_STATE
-  );
-}
-
-// ---------- the knobs ----------
-{
-  const { settings: defaults, corrections } = effectiveGridOffSettings(DEFAULT_GRID_OFF_SETTINGS);
-  check(
-    "the defaults (10 %, 5 %, 10 min, 5 s, 60 s, 3 min, polling on) pass uncorrected",
-    defaults.min_soc_percent === 10 &&
-      defaults.switch_on_soc_margin_percent === 5 &&
-      defaults.reconnect_before_window_minutes === 10 &&
-      defaults.shutdown_wait_seconds === 5 &&
-      defaults.min_seconds_between_switches === 60 &&
-      defaults.stuck_p1_after_minutes === 3 &&
-      defaults.poll_machine_model &&
-      corrections.length === 0
-  );
-  check(
-    "a missing section takes the defaults, with a correction each",
-    effectiveGridOffSettings(undefined).settings.min_soc_percent === 10 &&
-      effectiveGridOffSettings(undefined).corrections.length === 11
-  );
-  const clamped = effectiveGridOffSettings({
-    ...DEFAULT_GRID_OFF_SETTINGS,
-    min_soc_percent: 2,
-    reconnect_before_window_minutes: "soon",
-    shutdown_wait_seconds: 600,
-  });
-  check(
-    "out-of-bounds knobs are clamped, a non-number falls back, each with a correction",
-    clamped.settings.min_soc_percent === 5 &&
-      clamped.settings.reconnect_before_window_minutes === 10 &&
-      clamped.settings.shutdown_wait_seconds === 20 &&
-      clamped.corrections.length === 3
-  );
-}
-{
-  const merged = mergeWithDefaults({} as Partial<Config>);
-  check("a config.json without grid_off gets the defaults", merged.grid_off.min_soc_percent === 10);
-  const partial = mergeWithDefaults({ grid_off: { min_soc_percent: 20 } } as unknown as Partial<Config>);
-  check(
-    "grid_off merges key by key",
-    partial.grid_off.min_soc_percent === 20 &&
-      partial.grid_off.reconnect_before_window_minutes === default_config.grid_off.reconnect_before_window_minutes
   );
 }
 

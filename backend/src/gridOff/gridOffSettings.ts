@@ -9,7 +9,11 @@ import { effectiveBoundedNumber, type NumberSettingBounds } from "../config/boun
 /** The numeric knobs (poll_machine_model and auto_enabled are the switches) */
 export type GridOffSettingName = Exclude<keyof GridOffConfig, "poll_machine_model" | "auto_enabled">;
 
-export type GridOffSettingBounds = NumberSettingBounds & { unit: "%" | "min" | "s" };
+export type GridOffSettingBounds = NumberSettingBounds & {
+  unit: "%" | "min" | "s";
+  /** The config page's input step; 1 where none is given */
+  step?: number;
+};
 
 export const GRID_OFF_SETTING_BOUNDS = {
   // The owner's floor for running on the battery alone. Under 5 % the Ah ledger's drift (0.9–4.2 pp a day)
@@ -18,9 +22,14 @@ export const GRID_OFF_SETTING_BOUNDS = {
   min_soc_percent: { defaultValue: 10, min: 5, max: 80, unit: "%" },
   // Switching on needs this much above the floor, so the switch can't flap on the floor itself
   switch_on_soc_margin_percent: { defaultValue: 5, min: 1, max: 30, unit: "%" },
-  // A DM write commits ~10 s after its ACK and the inverter then waits its 60 s grid check before it
-  // connects, so under 3 min a window could start with the house still off the grid.
-  reconnect_before_window_minutes: { defaultValue: 10, min: 3, max: 120, unit: "min" },
+  // The inverter runs its own 60 s grid check before it closes the grid relay. Measured with the hall sensor over the
+  // 108 reconnects of 2026-11-05…12-28, from DM050 queued: the relay closes (the grid takes the house) after
+  // 59.5–61.6 s, and the inverter can charge or export after 64.5–69.5 s. DM050 itself went out up to 9.3 s into the
+  // lead (the guards' 10 s tick). So 1.5 min covers every reconnect measured, 69.5 + 9.3 s at worst, and needs no
+  // padding; the default 3 min also survives one lost DM050, resent after 60 s (never needed so far). At 1 min a
+  // window's power comes 5–20 s late: the window simply begins then, since buying and feeding hold their writes until
+  // the inverter reads 050 (after 10–29 s). A longer grid check set on the inverter would need the lead to follow.
+  reconnect_before_window_minutes: { defaultValue: 3, min: 1, max: 120, unit: "min", step: 0.5 },
   // A clean stop (systemctl restart) waits at most this for the inverter to ACK DM050; the inverter commits
   // an ACKed write by itself. 0 = don't wait (the next start's fail-safe still switches back).
   shutdown_wait_seconds: { defaultValue: 5, min: 0, max: 20, unit: "s" },

@@ -30,7 +30,12 @@ function check(name: string, condition: boolean, detail = "") {
 const MINUTE_MS = 60_000;
 // 23:00 Swedish time (CET in November)
 const NOW_MS = Date.parse("2026-11-05T22:00:00Z");
-const settings: GridOffConfig = { ...DEFAULT_GRID_OFF_SETTINGS, auto_enabled: true };
+// The scenarios' times are built on a 10 min lead (the default is shorter)
+const settings: GridOffConfig = {
+  ...DEFAULT_GRID_OFF_SETTINGS,
+  auto_enabled: true,
+  reconnect_before_window_minutes: 10,
+};
 
 function buyWindowAt(startOffsetMinutes: number, durationMinutes: number): ScheduleWindows {
   return {
@@ -260,6 +265,35 @@ function decide(overrides: Partial<AutoGridOffSituation> = {}): AutoGridOffDecis
     "held back after a failure: the next try",
     expectedNextSwitch(autoGridOffDecision(blockedSituation, settings), blockedSituation, settings)?.at ===
       NOW_MS + 3 * MINUTE_MS
+  );
+}
+
+// ---------- a lead of a minute and a half ----------
+{
+  const ninetySeconds: GridOffConfig = { ...settings, reconnect_before_window_minutes: 1.5 };
+  const due = autoGridOffDecision(withBuyWindow(1.5, 60, { offGridRequested: true }), ninetySeconds);
+  check(
+    "a 1.5 min lead: back on 90 s before the window, and the reason says 1.5 min",
+    due.kind === "window" && due.reason.includes("starts within 1.5 min (reconnect_before_window_minutes)"),
+    due.reason
+  );
+  const staying = autoGridOffDecision(withBuyWindow(1.55, 60, { offGridRequested: true }), ninetySeconds);
+  check(
+    "…93 s before it: still off, saying 1.5 min before a window",
+    staying.model === "151" && staying.reason.includes("or 1.5 min before a window"),
+    staying.reason
+  );
+  const tonight = withBuyWindow(120, 60);
+  const reconnect = expectedNextSwitch(autoGridOffDecision(tonight, ninetySeconds), tonight, ninetySeconds);
+  check(
+    "…the next switch is 90 s before the window at 01:00",
+    reconnect?.model === "050" && reconnect.at === NOW_MS + 118.5 * MINUTE_MS,
+    JSON.stringify(reconnect)
+  );
+  check(
+    "…and the shortest stretch counts to it: a window in 61.5 min leaves 60, one in 61.4 min doesn't",
+    autoGridOffDecision(withBuyWindow(61.5, 60), ninetySeconds).model === "151" &&
+      autoGridOffDecision(withBuyWindow(61.4, 60), ninetySeconds).kind === "short_stretch"
   );
 }
 

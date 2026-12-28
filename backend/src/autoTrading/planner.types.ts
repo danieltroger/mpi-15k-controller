@@ -63,8 +63,8 @@ export type PlannerKnobs = Pick<
   /** The meter_calibration section, corrected to its bounds: revenue is credited at what the meter counts (simulate.ts) */
   meter_calibration: MeterCalibration;
   /**
-   * The grid_off section, corrected to its bounds: with auto_enabled the simulation models the quarters
-   * automatic grid-off would be off the grid in (simulateGridOff.ts); off, nothing in it is read
+   * The grid_off section, corrected to its bounds: with auto_enabled the simulation models the time automatic
+   * grid-off would be off the grid (simulateGridOff.ts); off, nothing in it is read
    */
   grid_off: GridOffConfig;
 };

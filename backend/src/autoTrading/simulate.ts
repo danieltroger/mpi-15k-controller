@@ -4,8 +4,9 @@
  * of the energy left at the end, when the plan has one), floor violations and the SOC trajectory. Shared by the allocation passes (sellAllocation.ts, buyAllocation.ts, holdAllocation.ts) and the
  * local search in sellConsolidation.ts, which is why it lives in its own module. The revenue is what the utility
  * meter will count (knobs.meter_calibration, simulatedMeterCredit.ts); the energies and the SOC stay as the
- * inverter sees them. With grid_off.auto_enabled the idle quarters automatic grid-off would have off the grid
- * feed nothing to the grid and drain the battery grid_off_saving_watts less (simulateGridOff.ts).
+ * inverter sees them. With grid_off.auto_enabled the idle time automatic grid-off would have off the grid, whole
+ * quarters or the part of one before a window's reconnect, feeds nothing to the grid and drains the battery
+ * grid_off_saving_watts less (simulateGridOff.ts).
  */
 
 import { rampedSlotExport, sellRampWattsPerMinute } from "./feedInRamp.ts";
@@ -19,7 +20,7 @@ import {
 import { BASELINE_FEED_SOLAR_MARGIN_WATTS } from "./simulateConstants.ts";
 import {
   autoGridOffModelled,
-  offGridInSlot,
+  offGridHoursInSlot,
   offGridOwnDrawWatts,
   offGridSocBands,
   offGridWindowGaps,
@@ -86,7 +87,12 @@ export function simulate(
     // Runtime never does both at once (feedWhenNoSolar errors out) — selling wins in our model
     const buySetW = sellSetW > 0 ? 0 : requestedBuyW;
     // Judged before the hold branch, so a hold (a window) puts the switch back on the grid like any other
-    if (offGridGaps && offGridBands) offGrid = offGridInSlot(offGrid, offGridGaps, i, socWh, offGridBands);
+    let offGridH = 0;
+    if (offGridGaps && offGridBands) {
+      offGridH = offGridHoursInSlot(offGrid, offGridGaps, i, socWh, offGridBands);
+      // A reconnect inside the slot leaves it on the grid
+      offGrid = offGridH >= slot.durationH;
+    }
 
     const holdPowerW = modelHolds && sellSetW === 0 ? holdPowerInSlot(slot, buyW[i], knobs.hold_enabled) : 0;
     if (holdPowerW > 0) {
@@ -127,8 +133,10 @@ export function simulate(
       continue;
     }
 
-    // Off the grid is only ever an idle quarter: any window keeps it on
-    if (offGrid) offGridHours += slot.durationH;
+    // Off the grid is only ever idle time, the first of the slot: any window keeps the whole slot on. Without
+    // automatic grid-off onGridH is exactly the slot's duration
+    offGridHours += offGridH;
+    const onGridH = slot.durationH - offGridH;
     // Off the grid: the night feed's battery drain, which nothing credits (offGridOwnDrawWatts)
     let offGridFeedDrainW = 0;
 
@@ -166,8 +174,8 @@ export function simulate(
         // the whole setpoint, but the meter counts little of it: at 300 W about nothing (simulatedMeterCredit.ts).
         // Off the grid the feed holds (gridOffInForce) and the meter reads 0, but the inverter still burns most of
         // what the feed covered: the drain stays, its credit and its meter terms don't
-        if (offGrid) offGridFeedDrainW = knobs.baseline_feed_watts;
-        else {
+        if (offGridH > 0) offGridFeedDrainW = knobs.baseline_feed_watts;
+        if (onGridH > 0) {
           exportW = knobs.baseline_feed_watts;
           feedReadingShortfallW = feedReadingShortfallWatts(exportW, ratingHeadroomW, calibration);
         }
@@ -176,19 +184,15 @@ export function simulate(
       reachedExportW = exportW;
     }
 
-    let netBattW: number;
-    if (gridChargeW > 0) {
-      netBattW = slot.pvW + gridChargeW;
-    } else if (offGrid) {
-      netBattW =
+    // The slot's mean net battery power: the on-grid one, unless part of the slot is off the grid
+    let netBattW = gridChargeW > 0 ? slot.pvW + gridChargeW : slot.pvW - slot.houseW - parasiticW - exportW;
+    let deltaWh = batteryDeltaWh(netBattW, onGridH, knobs);
+    if (offGridH > 0) {
+      const offGridNetW =
         slot.pvW - slot.houseW - offGridOwnDrawWatts(parasiticW, offGridFeedDrainW, knobs.grid_off_saving_watts);
-    } else {
-      netBattW = slot.pvW - slot.houseW - parasiticW - exportW;
+      deltaWh += batteryDeltaWh(offGridNetW, offGridH, knobs);
+      netBattW = (netBattW * onGridH + offGridNetW * offGridH) / slot.durationH;
     }
-    const deltaWh =
-      netBattW >= 0
-        ? netBattW * knobs.charge_efficiency * slot.durationH
-        : (netBattW / knobs.discharge_efficiency) * slot.durationH;
     socWh += deltaWh;
 
     if (socWh > cap) {
@@ -210,7 +214,7 @@ export function simulate(
       meterExtraImportW += passThroughExtraImportWatts(importedForHouseWh / slot.durationH, -netBattW, calibration);
     }
 
-    const exportedWh = exportW * slot.durationH;
+    const exportedWh = exportW * onGridH;
     if (sellSetW > 0) {
       sellExportWh += exportedWh;
       sellExportWhPerSlot[i] = exportedWh;
@@ -220,8 +224,9 @@ export function simulate(
     revenueSek -= (slotImportWh / 1000) * (spot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
     // Credited at what the meter counts: less of the feed and the PV let through, more on top of the imports
     // (0 at the identity calibration). The energies above stay as the inverter sees them.
-    const uncountedExportWh =
-      uncountedExportWatts(exportW + overflowW, feedReadingShortfallW, calibration) * slot.durationH;
+    let uncountedExportWh = uncountedExportWatts(exportW + overflowW, feedReadingShortfallW, calibration) * onGridH;
+    // A battery that fills up off the grid still sells its overflow, over the whole slot: the switch reconnects when full
+    if (offGridH > 0) uncountedExportWh += uncountedExportWatts(overflowW, 0, calibration) * offGridH;
     revenueSek -= (uncountedExportWh / 1000) * (spot + knobs.sell_bonus_sek_per_kwh);
     revenueSek -=
       ((meterExtraImportW * slot.durationH) / 1000) * (spot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
@@ -262,6 +267,15 @@ export function simulate(
     endEnergyValueSek,
     offGridHours,
   };
+}
+
+/** What a net power into the battery (W, negative = out of it) changes its energy by over these hours (DC Wh) */
+function batteryDeltaWh(
+  netW: number,
+  hours: number,
+  knobs: Pick<PlannerKnobs, "charge_efficiency" | "discharge_efficiency">
+): number {
+  return netW >= 0 ? netW * knobs.charge_efficiency * hours : (netW / knobs.discharge_efficiency) * hours;
 }
 
 /**

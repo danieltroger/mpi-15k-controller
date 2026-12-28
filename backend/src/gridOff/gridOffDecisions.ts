@@ -274,7 +274,8 @@ function describeGuardWindowConflict(
   settings: GridOffConfig
 ): string {
   if (window.startMs <= situation.nowMs) return `a ${window.kind} window is active (${window.start} → ${window.end})`;
-  const minutesAway = Math.ceil((window.startMs - situation.nowMs) / 60_000);
+  // To a tenth, rounded up: the lead may be 1.5 min, and "starts in 2 min, within 1.5" would contradict itself
+  const minutesAway = Math.ceil((window.startMs - situation.nowMs) / 6_000) / 10;
   return `a ${window.kind} window starts in ${minutesAway} min (${window.start}), within grid_off.reconnect_before_window_minutes ${settings.reconnect_before_window_minutes}`;
 }
 

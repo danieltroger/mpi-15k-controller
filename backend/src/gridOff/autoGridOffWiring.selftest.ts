@@ -36,7 +36,11 @@ console.log = (...args: unknown[]) => {
 const START_MS = Date.parse("2026-11-05T21:00:00Z");
 const MINUTE_MS = 60_000;
 
-const AUTO_ON: Config = { ...default_config, grid_off: { ...default_config.grid_off, auto_enabled: true } };
+// The scenarios' times are built on a 10 min lead (the default is shorter)
+const AUTO_ON: Config = {
+  ...default_config,
+  grid_off: { ...default_config.grid_off, auto_enabled: true, reconnect_before_window_minutes: 10 },
+};
 
 type Harness = ReturnType<typeof startHarness>;
 

@@ -19,7 +19,11 @@ import {
   METER_CALIBRATION_BOUNDS,
   type MeterCalibrationSettingName,
 } from "../../../../backend/src/grid/meterCalibrationBounds";
-import { GRID_OFF_SETTING_BOUNDS, type GridOffSettingName } from "../../../../backend/src/gridOff/gridOffSettings";
+import {
+  GRID_OFF_SETTING_BOUNDS,
+  type GridOffSettingBounds,
+  type GridOffSettingName,
+} from "../../../../backend/src/gridOff/gridOffSettings";
 import {
   ENERGY_DISTRIBUTION_SETTING_BOUNDS,
   type EnergyDistributionSettingName,
@@ -158,8 +162,8 @@ function describeMeterCalibrationBounds(settingName: MeterCalibrationSettingName
 
 /** Number-input hints for a grid-off knob: the bounds the backend clamps to */
 function gridOffSettingInput(settingName: GridOffSettingName): Partial<ConfigFieldMeta> {
-  const { min, max, unit } = GRID_OFF_SETTING_BOUNDS[settingName];
-  return { unit, min, max, step: 1 };
+  const { min, max, unit, step = 1 }: GridOffSettingBounds = GRID_OFF_SETTING_BOUNDS[settingName];
+  return { unit, min, max, step };
 }
 function describeGridOffSettingBounds(settingName: GridOffSettingName): string {
   const { min, max, unit, defaultValue } = GRID_OFF_SETTING_BOUNDS[settingName];
@@ -554,7 +558,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["automatic_trading", "grid_off_saving_watts"],
         "Grid-off: battery drain saved",
-        `Only while Automatic grid-off (Grid relay off) is on. The plan then models the quarters it would have the grid off in, the way the switch decides: idle ones, no window within "Back on the grid before a window"; switching off from the switch-off SOC (floor + margin) up to below "Automatic: off again below SOC" with at least "Automatic: shortest stretch off" before the next window's reconnect, and back on below "Back on the grid below SOC" or at "Automatic: back on the grid at SOC". There nothing is fed to the grid (no night-feed credit; the meter reads 0) and the battery drains this much less. It's the whole battery-side difference: the night feed's drain stays in the plan, because the inverter still burns most of what the feed covered. Measured over whole nights with the feed included, off the grid drained ~95–110 W less (hall-sensor balance 2026-10-26 ≈ 110 W, meter data 2026-11-03 ≈ 95 W); the default 45 W, the draw the 2026-11-05 test saw go, is conservative until a measurement in Off-Grid III itself. More makes every quarter off the grid, and so every window's lead and short gap, count for more; above the measured ~110 W the plan counts on battery the nights don't leave. Off, plans are exactly as without automatic grid-off. Applies from the next plan run. ${describePlannerKnobBounds("grid_off_saving_watts")}`,
+        `Only while Automatic grid-off (Grid relay off) is on. The plan then models the time it would have the grid off, the way the switch decides: idle time, until "Back on the grid before a window" before the next one (a quarter that falls in is off the grid until then and on it after); switching off from the switch-off SOC (floor + margin) up to below "Automatic: off again below SOC" with at least "Automatic: shortest stretch off" before the next window's reconnect, and back on below "Back on the grid below SOC" or at "Automatic: back on the grid at SOC". There nothing is fed to the grid (no night-feed credit; the meter reads 0) and the battery drains this much less. It's the whole battery-side difference: the night feed's drain stays in the plan, because the inverter still burns most of what the feed covered. Measured over whole nights with the feed included, off the grid drained ~95–110 W less (hall-sensor balance 2026-10-26 ≈ 110 W, meter data 2026-11-03 ≈ 95 W); the default 45 W, the draw the 2026-11-05 test saw go, is conservative until a measurement in Off-Grid III itself. More makes all time off the grid, and so every window's lead and short gap, count for more; above the measured ~110 W the plan counts on battery the nights don't leave. Off, plans are exactly as without automatic grid-off. Applies from the next plan run. ${describePlannerKnobBounds("grid_off_saving_watts")}`,
         { ...plannerKnobInput("grid_off_saving_watts"), heading: "Automatic grid-off" }
       ),
       f(
@@ -1217,7 +1221,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["grid_off", "reconnect_before_window_minutes"],
         "Back on the grid before a window",
-        `Switches back to 050 this long before any buy or sell window (a hold too) starts, and refuses to switch off while one is active or this close. The inverter needs ~10 s to commit the switch and then ~60 s of grid checks before it connects, so too little risks a window starting off the grid; more gives up that much grid-off time before each window. ${describeGridOffSettingBounds("reconnect_before_window_minutes")}`,
+        `Switches back to 050 this long before any buy or sell window (a hold too) starts, and refuses to switch off while one is active or this close. The inverter first runs its own 60 s grid check: over 108 measured reconnects the grid took the house 60–62 s after the command, and charging or exporting worked after 65–70 s; the command goes out up to 10 s into this time. So 1.5 min covers every one of them, 3 min also survives one lost command (sent again after 60 s), and at 1 min a window's power comes 5–20 s late. More gives up that much grid-off time before each window, which the plan counts too. A window that starts before the grid is there begins as soon as it is: per minute late a hold loses ~0.01 kWh, a full-power buy or sell ~0.25 kWh. Applies live; the planner uses it from the next plan run. ${describeGridOffSettingBounds("reconnect_before_window_minutes")}`,
         gridOffSettingInput("reconnect_before_window_minutes")
       ),
       f(
@@ -1246,7 +1250,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["grid_off", "auto_enabled"],
         "Automatic grid-off",
-        "On, the controller keeps the grid relay open (151) whenever nothing below or above says otherwise, and the System page's buttons are off. Back on the grid (050) when a sell, buy or hold window starts within \"Back on the grid before a window\", at the full-battery SOC below (so the PV can export), below \"Back on the grid below SOC\", on stale readings (the inverter's, or hall sensor 2's that the SOC is counted from), and on a controller stop. It switches off again once the window is over, the battery is back in the band, the stretch until the next window's reconnect is long enough, and the inverter's energy settings (which a machine model change resets) are written back. A switch to 151 that doesn't hold (refused, never read back, or reverted for stale readings or an unknown SOC) is retried 5 min later, then after 15 min, then hourly, until a routine switch back (a window, the battery) clears the count. Each change of what it wants is logged with the reason, and the System page shows it. Turning it off while the grid is off switches back to normal (050) at once; off, nothing switches by itself. The planner then also models the quarters off the grid (Trading: \"Grid-off: battery drain saved\"). Applies at once."
+        "On, the controller keeps the grid relay open (151) whenever nothing below or above says otherwise, and the System page's buttons are off. Back on the grid (050) when a sell, buy or hold window starts within \"Back on the grid before a window\", at the full-battery SOC below (so the PV can export), below \"Back on the grid below SOC\", on stale readings (the inverter's, or hall sensor 2's that the SOC is counted from), and on a controller stop. It switches off again once the window is over, the battery is back in the band, the stretch until the next window's reconnect is long enough, and the inverter's energy settings (which a machine model change resets) are written back. A switch to 151 that doesn't hold (refused, never read back, or reverted for stale readings or an unknown SOC) is retried 5 min later, then after 15 min, then hourly, until a routine switch back (a window, the battery) clears the count. Each change of what it wants is logged with the reason, and the System page shows it. Turning it off while the grid is off switches back to normal (050) at once; off, nothing switches by itself. The planner then also models the time off the grid (Trading: \"Grid-off: battery drain saved\"). Applies at once."
       ),
       f(
         ["grid_off", "auto_full_soc_percent"],
