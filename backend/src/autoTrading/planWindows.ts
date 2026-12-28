@@ -5,7 +5,7 @@
  * auto-trader writes to the schedule — its start, expected energy, average spot and the reason text.
  */
 
-import { holdGridImportKwh } from "./holdAllocation.ts";
+import { holdGridImportKwh } from "./holdSlots.ts";
 import { isRunningHoldSlot } from "./runningHold.ts";
 import type { PlannedWindow, PlannerInput, SimResult, Slot } from "./planner.types.ts";
 

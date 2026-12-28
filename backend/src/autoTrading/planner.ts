@@ -37,7 +37,8 @@ import { runningFeedAtNow, sellRampWattsPerMinute } from "./feedInRamp.ts";
 import { allocateSellsGreedily, bridgeSellValleys } from "./sellAllocation.ts";
 import { consolidateSellSlots } from "./sellConsolidation.ts";
 import { allocateArbitragePairs, preBuyAtCheapHours } from "./buyAllocation.ts";
-import { allocateHolds, holdNote, holdWattsBySlot, plannedHoldSlots } from "./holdAllocation.ts";
+import { allocateHolds, holdNote, holdWattsBySlot } from "./holdAllocation.ts";
+import { plannedHoldSlots } from "./holdSlots.ts";
 import { resolveRunningHold, runningHoldNote } from "./runningHold.ts";
 import { mergeAcceptedSlots, toPlanned, type PackagingContext } from "./planWindows.ts";
 import { terminalValuationFor, type TerminalValuationResult } from "./terminalValue.ts";
@@ -130,13 +131,7 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
   const arbitrage = allocateArbitragePairs(allocation, current, acceptedSell, acceptedBuy, notes);
   current = arbitrage.result;
 
-  // ---- With a terminal value, the holds (holdAllocation.ts): last, in the quarters no trade took. Before
-  // the buys they "averted" the shortfall at dearer quarters than the pre-buy would have bought at, and left
-  // it nothing to do: ~100–230 SEK per winter worse than this in the backtest ----
-  const holdPass = allocateHolds(allocation, current);
-  current = holdPass.result;
-
-  // ---- Merge windows (after all passes so arbitrage sells merge in too) ----
+  // ---- Merge the trade windows (after all their passes so arbitrage sells merge in too) ----
   const { windows: sellWindows, droppedShort } = mergeAcceptedSlots(
     slots,
     acceptedSell,
@@ -154,10 +149,16 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
 
   const { windows: buyWindows } = mergeAcceptedSlots(slots, acceptedBuy, buyW, "buy", knobs.min_window_minutes);
 
+  // ---- With a terminal value, the holds (holdAllocation.ts): last, in the quarters no trade took. Before
+  // the buys they "averted" the shortfall at dearer quarters than the pre-buy would have bought at, and left
+  // it nothing to do: ~100–230 SEK per winter worse than this in the backtest. After the short sells are dropped,
+  // so a hold isn't judged against a sell that won't be written ----
+  const holdPass = allocateHolds(allocation, current);
+  current = holdPass.result;
+
   // ---- Hold windows, as buy windows at the hold power. No minimum length here: the hold pass applied
   // hold_min_window_minutes already (and spared the run continuing a running hold, which this would measure
-  // from the current quarter, not from where it started), and dropping a short sell run above frees no
-  // quarter a hold could have had ----
+  // from the current quarter, not from where it started) ----
   const holdSlots = plannedHoldSlots(allocation);
   const { windows: holdWindows } = mergeAcceptedSlots(slots, holdSlots, holdWattsBySlot(allocation), "buy", 0);
   const holdPlanNote = holdNote(allocation, holdSlots, holdWindows.length, holdPass.budgetCut);

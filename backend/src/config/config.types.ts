@@ -120,7 +120,7 @@ export type AutomaticTradingConfig = {
    * draw), credited by the simulation; may be negative
    */
   hold_net_dc_in_watts: number;
-  /** A held quarter must gain this much per kWh the hold draws from the grid in it */
+  /** A held quarter, or a run of them, must gain this much per kWh the hold draws from the grid in it */
   hold_margin_sek_per_kwh: number;
   /** Hold runs shorter than this are dropped (after bridging) */
   hold_min_window_minutes: number;
