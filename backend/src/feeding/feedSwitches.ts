@@ -3,8 +3,11 @@
  * solar priority (SEP) the energy-distribution enforcement is writing back: after a grid reconnect it reads
  * Battery-Load-Grid, where the firmware NAKs EDF1, and the SEP write that repairs it clears an EDG1 ACKed just
  * before (112 reconnects up to 2026-12-29: EDF1 was NAKed the 5 times it went out without SEP01 written first,
- * never after it). It waits on SEP and not on "Feed to the utility" (EDC): EDF1 was ACKed 7 times with EDC
- * reading disabled and EDC1 not sent yet, and the reset HECS can read EDC enabled before SEP is back.
+ * never after it). Without the wait SEP01 mostly goes first, but nothing makes it: the effects that react to the
+ * DM050 answer change their order from round to round, HECS can be too old to judge, and SEP01 can be held by the
+ * session's identical-setter gate or be refused.
+ * It waits on SEP and not on "Feed to the utility" (EDC): EDF1 was ACKed 7 times with EDC reading disabled and
+ * EDC1 not sent yet, and the reset HECS can read EDC enabled before SEP is back.
  */
 import { type Accessor, createEffect, createMemo, untrack } from "solid-js";
 import type { EnergyDistributionStatus } from "../energyDistribution/energyDistribution.types.ts";
@@ -19,18 +22,24 @@ import { logLog, warnLog } from "../utilities/logging.ts";
  */
 export const FEED_SWITCH_ON_MAX_HOLD_MS = 60_000;
 
+export type FeedSwitchOnHold = {
+  /** Why EDF1/EDG1 have to wait right now, or undefined */
+  heldBecause: Accessor<string | undefined>;
+  /** What the enforcement still has to restore on the grid, or undefined; it outlasts the hold's maximum */
+  pendingRestore: Accessor<string | undefined>;
+};
+
 export function wireFeedSwitches({
   wantFeedIntoGrid,
   gridOffInForce,
-  switchOnHeldBecause,
+  switchOnHold,
   $usbValues,
   queueSetter,
 }: {
   /** Undefined: not decided yet, or not safe to switch on yet. Nothing is queued then */
   wantFeedIntoGrid: Accessor<boolean | undefined>;
   gridOffInForce: Accessor<boolean>;
-  /** createFeedSwitchOnHold's */
-  switchOnHeldBecause: Accessor<string | undefined>;
+  switchOnHold: FeedSwitchOnHold;
   $usbValues: UsbValues;
   queueSetter: (item: SetterQueueItem) => void;
 }): void {
@@ -39,7 +48,7 @@ export function wireFeedSwitches({
     if (feedIntoGrid == undefined) return;
     if (gridOffInForce()) return;
     // Switching off never waits
-    if (feedIntoGrid && switchOnHeldBecause() !== undefined) return;
+    if (feedIntoGrid && switchOnHold.heldBecause() !== undefined) return;
     // Desired state, queued even when the readback already matches: that replaces any queued
     // opposite command (which would otherwise still land once its identical-setter gate opened),
     // and the session drops a setter the inverter already holds without sending anything.
@@ -55,13 +64,23 @@ export function wireFeedSwitches({
       });
     }
   });
+  // One line per hold that keeps a wanted feed waiting, however often the wish comes and goes meanwhile (AC
+  // charging reads on for a while after a reconnect), and one when that hold ends
+  createEffect<boolean>(logged => {
+    const reason = switchOnHold.heldBecause();
+    if (reason === undefined) {
+      if (logged) untrack(() => logHoldEnded(switchOnHold, gridOffInForce));
+      return false;
+    }
+    if (logged || !wantFeedIntoGrid()) return logged;
+    logLog(
+      `Battery feed: EDF1/EDG1 wait until the energy settings are back (${reason}), at most ${FEED_SWITCH_ON_MAX_HOLD_MS / 1000} s`
+    );
+    return true;
+  }, false);
 }
 
-/**
- * Why EDF1/EDG1 have to wait right now, or undefined: SEP reads differently from the profile in force, for at
- * most FEED_SWITCH_ON_MAX_HOLD_MS from when that was first seen on the grid. Logged once when it begins and
- * once when it ends.
- */
+/** SEP reads differently from the profile in force: hold for at most FEED_SWITCH_ON_MAX_HOLD_MS from when it first did, on the grid */
 export function createFeedSwitchOnHold({
   energyDistributionStatus,
   gridOffInForce,
@@ -73,9 +92,10 @@ export function createFeedSwitchOnHold({
   /** Re-evaluates the hold, so it ends within a tick of its maximum */
   clockTick: Accessor<unknown>;
   monotonicNowMs: () => number;
-}): Accessor<string | undefined> {
-  // Judged on the status' fields, not its divergence episode: the fields are current in the very update that
-  // ends the grid-off hold, the episode only opens in an effect that may run after feeding's
+}): FeedSwitchOnHold {
+  // Judged on the status' fields, not its divergence episode: the fields are memos of the decoded round, so
+  // they're current whenever the DM050 that ends the grid-off hold is, whichever effect runs first; the episode
+  // opens in an effect that may run after feeding's
   const pendingRestore = createMemo(() =>
     gridOffInForce() ? undefined : pendingSolarPriorityRestore(energyDistributionStatus())
   );
@@ -89,29 +109,14 @@ export function createFeedSwitchOnHold({
     clockTick();
     return monotonicNowMs() - sinceMs < FEED_SWITCH_ON_MAX_HOLD_MS ? pendingRestore() : undefined;
   });
-  createEffect<string | undefined>(previousReason => {
-    const reason = heldBecause();
-    if (reason !== undefined && previousReason === undefined) {
-      logLog(
-        `Battery feed: EDF1/EDG1 wait until the energy settings are back (${reason}), at most ${FEED_SWITCH_ON_MAX_HOLD_MS / 1000} s`
-      );
-    } else if (reason === undefined && previousReason !== undefined) {
-      const stillPending = untrack(pendingRestore);
-      if (stillPending === undefined) logLog("Battery feed: EDF1/EDG1 no longer wait for the energy settings");
-      else {
-        warnLog(
-          `Battery feed: after ${FEED_SWITCH_ON_MAX_HOLD_MS / 1000} s ${stillPending} — EDF1/EDG1 no longer wait for it`
-        );
-      }
-    }
-    return reason;
-  }, undefined);
-  return heldBecause;
+  return { heldBecause, pendingRestore };
 }
 
 /**
  * What the enforcement still has to write to SEP, or undefined. Nothing is pending where it writes nothing:
- * no DM readback (so no profile in force), SEP unmanaged, or missing from the HECS answer.
+ * no DM readback (so no profile in force), SEP unmanaged, or missing from the HECS answer. One gap: with SEP
+ * managed in the off_grid_iii profile too (it isn't by default), the HECS read beside the first DM050 predates
+ * the reset and can match, so nothing waits then.
  */
 function pendingSolarPriorityRestore(status: EnergyDistributionStatus): string | undefined {
   if (status.profile_name === undefined) return undefined;
@@ -119,4 +124,17 @@ function pendingSolarPriorityRestore(status: EnergyDistributionStatus): string |
   if (!priority || priority.desired === UNMANAGED) return undefined;
   if (priority.inverter === undefined || priority.inverter === priority.desired) return undefined;
   return `${ENERGY_DISTRIBUTION_FIELD_LABELS[priority.field]} reads ${priority.inverter}, the config wants ${priority.desired}`;
+}
+
+function logHoldEnded(switchOnHold: FeedSwitchOnHold, gridOffInForce: Accessor<boolean>): void {
+  const stillPending = switchOnHold.pendingRestore();
+  if (stillPending !== undefined) {
+    warnLog(
+      `Battery feed: after ${FEED_SWITCH_ON_MAX_HOLD_MS / 1000} s ${stillPending} — EDF1/EDG1 no longer wait for it`
+    );
+  } else if (gridOffInForce()) {
+    logLog("Battery feed: the grid is switched off again — EDF1/EDG1 stay held for that");
+  } else {
+    logLog("Battery feed: EDF1/EDG1 no longer wait for the energy settings");
+  }
 }

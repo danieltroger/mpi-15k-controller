@@ -112,8 +112,19 @@ export function createEnergyDistributionEnforcement(environment: EnergyDistribut
     correctedEnergyDistributionSettings(environment.config().inverter_energy_distribution, correctionWarnings)
   );
   const workingModeCode = createMemo(() => environment.workingModeCode());
-  const [machineModel, setMachineModel] = createSignal<MachineModelReading | undefined>(undefined);
-  const [hecs, setHecs] = createSignal<HecsReading | undefined>(undefined);
+  // Memos and not signals set by an effect: whoever reads the status in the update a DM or HECS round comes in
+  // (feeding does, feedSwitches.ts) gets that round's values, whichever effect runs first
+  const machineModel = createMemo<MachineModelReading | undefined>(previous => {
+    const round = environment.lastDecodedRound();
+    if (round?.command !== "DM") return previous;
+    const model = round.fields.machine_model;
+    // The grid-off switch warns about a DM round without one
+    return typeof model === "string" ? { model, atMs: round.decodedAt } : previous;
+  }, undefined);
+  const hecs = createMemo<HecsReading | undefined>(previous => {
+    const round = environment.lastDecodedRound();
+    return round?.command === "HECS" ? { fields: round.fields, decodedAtMs: round.decodedAt } : previous;
+  }, undefined);
   const [episode, setEpisode] = createSignal<DivergenceEpisode | undefined>(undefined);
   const [unreadFieldsEpisode, setUnreadFieldsEpisode] = createSignal<UnreadFieldsEpisode | undefined>(undefined);
   // Primitives, so the status (and the ws) only moves when they do
@@ -136,18 +147,6 @@ export function createEnergyDistributionEnforcement(environment: EnergyDistribut
     lastReadbackRequestAtMs: undefined,
   };
 
-  createEffect(() => {
-    const round = environment.lastDecodedRound();
-    if (round?.command === "HECS") setHecs({ fields: round.fields, decodedAtMs: round.decodedAt });
-    if (round?.command !== "DM") return;
-    const model = round.fields.machine_model;
-    // The grid-off switch warns about a DM round without one
-    if (typeof model !== "string") return;
-    const previous = untrack(machineModel);
-    setMachineModel({ model, atMs: round.decodedAt });
-    // A DM change resets HECS, but the HECS beside this readback was read before it: read one after it
-    if (previous && previous.model !== model) untrack(() => requestHecsReadback(context, "the machine model changed"));
-  });
   createEffect<string | undefined>(previousCode => {
     const code = workingModeCode();
     if (previousCode !== undefined && code !== undefined && code !== previousCode) {
@@ -156,15 +155,20 @@ export function createEnergyDistributionEnforcement(environment: EnergyDistribut
     return code;
   });
   // The tick covers the passing of time: the fallback retry, the P2, a readback going stale
-  createEffect(() => {
+  createEffect<string | undefined>(previousModel => {
+    const model = machineModel()?.model;
     hecs();
-    machineModel();
     workingModeCode();
     environment.requestedMachineModel();
     settings();
     environment.config().usb_parameter_setting.poll_values_interval_seconds;
+    // A DM change resets HECS, but the HECS beside this readback was read before it: read one after it
+    if (previousModel !== undefined && model !== previousModel) {
+      untrack(() => requestHecsReadback(context, "the machine model changed"));
+    }
     untrack(() => evaluateEnforcement(context));
-  });
+    return model;
+  }, undefined);
   const tickTimer = setInterval(() => {
     // A throw out of a timer callback is an uncaught exception, i.e. a controller restart
     try {

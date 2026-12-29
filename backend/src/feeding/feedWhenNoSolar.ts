@@ -93,7 +93,7 @@ export function feedWhenNoSolar({
     return prev;
   });
 
-  const switchOnHeldBecause = createFeedSwitchOnHold({
+  const switchOnHold = createFeedSwitchOnHold({
     energyDistributionStatus,
     gridOffInForce,
     clockTick: useNow,
@@ -111,7 +111,7 @@ export function feedWhenNoSolar({
           when: +new Date(),
         });
       }
-      const heldBecause = what ? switchOnHeldBecause() : undefined;
+      const heldBecause = what ? switchOnHold.heldBecause() : undefined;
       setLastReason({
         what: `shouldEnableFeeding currently wants to be ${what} because ${reason}${heldBecause ? ` — EDF1/EDG1 held back: ${heldBecause}` : ""}`,
         when: +new Date(),
@@ -283,7 +283,7 @@ export function feedWhenNoSolar({
       return undefined;
     },
     gridOffInForce,
-    switchOnHeldBecause,
+    switchOnHold,
     $usbValues,
     queueSetter,
   });
