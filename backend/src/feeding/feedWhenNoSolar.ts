@@ -11,7 +11,9 @@ import { useFromMqttProvider } from "../mqttValues/MQTTValuesProvider.ts";
 import { reactiveBatteryVoltage } from "../mqttValues/mqttHelpers.ts";
 import { useInverterComms } from "../inverterComms/InverterCommsProvider.ts";
 import { inverterIdleWatts } from "../battery/ahLedgerDerivedValues.ts";
+import type { EnergyDistributionStatus } from "../energyDistribution/energyDistribution.types.ts";
 import { batteryStateFeedingGate } from "./batteryStateFeedingGate.ts";
+import { createFeedSwitchOnHold, wireFeedSwitches } from "./feedSwitches.ts";
 import { feedInLimitThrottleLimits, type SetterTargetWish } from "../inverterComms/setterChangeThrottle.ts";
 import {
   createThrottledSetterTarget,
@@ -31,6 +33,7 @@ export function feedWhenNoSolar({
   exportAmountForSelling,
   chargingAmperageForBuying,
   gridOffInForce,
+  energyDistributionStatus,
 }: {
   configSignal: Awaited<ReturnType<typeof get_config_object>>;
   isCharging: Accessor<boolean | undefined>;
@@ -43,6 +46,8 @@ export function feedWhenNoSolar({
    * GPMP writes hold until the inverter is back on 050, and then go out as the current wish
    */
   gridOffInForce: Accessor<boolean>;
+  /** The energy-distribution enforcement's: EDF1/EDG1 wait while it restores the solar priority */
+  energyDistributionStatus: Accessor<EnergyDistributionStatus>;
 }) {
   let debounceTimeout: ReturnType<typeof setTimeout> | undefined;
   let lastChange = 0;
@@ -88,6 +93,13 @@ export function feedWhenNoSolar({
     return prev;
   });
 
+  const switchOnHeldBecause = createFeedSwitchOnHold({
+    energyDistributionStatus,
+    gridOffInForce,
+    clockTick: useNow,
+    monotonicNowMs: () => performance.now(),
+  });
+
   const shouldEnableFeeding = createMemo<boolean | undefined>(prev => {
     const doWithReason = (what: boolean | undefined, reason: string) => {
       if (what !== prev) {
@@ -99,7 +111,11 @@ export function feedWhenNoSolar({
           when: +new Date(),
         });
       }
-      setLastReason({ what: `shouldEnableFeeding currently wants to be ${what} because ${reason}`, when: +new Date() });
+      const heldBecause = what ? switchOnHeldBecause() : undefined;
+      setLastReason({
+        what: `shouldEnableFeeding currently wants to be ${what} because ${reason}${heldBecause ? ` — EDF1/EDG1 held back: ${heldBecause}` : ""}`,
+        when: +new Date(),
+      });
       return what;
     };
     const importAmount = chargingAmperageForBuying();
@@ -255,36 +271,21 @@ export function feedWhenNoSolar({
   debugLog(`feedWhenNoSolar started`);
   onCleanup(() => debugLog(`feedWhenNoSolar terminated (cleaned up)`));
 
-  createEffect(() => {
-    const shouldEnable = debouncedShouldEnableFeeding();
-    if (shouldEnable == undefined) return;
-    let wantFeedIntoGrid: undefined | boolean;
-    if (shouldEnable) {
+  wireFeedSwitches({
+    wantFeedIntoGrid: () => {
+      const shouldEnable = debouncedShouldEnableFeeding();
+      if (!shouldEnable) return shouldEnable;
       const currentlySetTo = $usbValues.maximum_feeding_grid_power;
       if (currentlySetTo && parseFloat(currentlySetTo) === feedInLimitWatts() && !currentlyBuying()) {
         // Only actually start feeding in once it's confirmed we won't start feeding with 15kw when we shouldn't. And that we're not still buying/AC Charging.
-        wantFeedIntoGrid = true;
+        return true;
       }
-    } else {
-      wantFeedIntoGrid = false;
-    }
-
-    if (wantFeedIntoGrid == undefined) return;
-    if (gridOffInForce()) return;
-    // Desired state, queued even when the readback already matches: that replaces any queued
-    // opposite command (which would otherwise still land once its identical-setter gate opened),
-    // and the session drops a setter the inverter already holds without sending anything.
-    const commandsToQueue: ("EDF" | "EDG")[] = [];
-    if ($usbValues.battery_discharge_to_feed_grid_when_solar_input_loss) commandsToQueue.push("EDG");
-    if ($usbValues.battery_discharge_to_feed_grid_when_solar_input_normal) commandsToQueue.push("EDF");
-    for (const command of commandsToQueue) {
-      // replacesPrefix drops any queued-but-unsent command for the same parameter
-      queueSetter({
-        command: `${command}${+wantFeedIntoGrid ? 1 : 0}`,
-        replacesPrefix: command,
-        refreshAfterSend: ["HECS"],
-      });
-    }
+      return undefined;
+    },
+    gridOffInForce,
+    switchOnHeldBecause,
+    $usbValues,
+    queueSetter,
   });
 
   // Add a debounce to every change of the value (wait for 1 minute for the value to change again before actually changing it) so that clouds coinciding with spikey power consumers don't reduce our grid feed in power unintentionally for like 10 minutes, see http://192.168.0.3:3002/d/cdhmg2rukhkw0d/first-dashboard?orgId=1&from=1715682530262&to=1715684400506
@@ -320,7 +321,7 @@ export function feedWhenNoSolar({
       // before EDB0 is a separate F14 lever, not part of the window-end sequence
       return;
     }
-    // Desired state, queued even when the readback already shows it (see the EDF/EDG effect above):
+    // Desired state, queued even when the readback already shows it (see feedSwitches.ts):
     // replacesPrefix drops any queued-but-unsent max-feed-in-power command for this newer target,
     // and the session sends nothing when the inverter already holds it
     if ($usbValues.maximum_feeding_grid_power) {
