@@ -242,7 +242,6 @@ function main() {
                             exportAmountForSelling,
                             chargingAmperageForBuying: chargingAmperageForBuyingOnGrid,
                             gridOffInForce: gridOff.gridOffInForce,
-                            energyDistributionStatus: energyDistribution.status,
                           });
                         },
                         e => {

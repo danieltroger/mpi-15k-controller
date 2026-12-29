@@ -112,8 +112,8 @@ export function createEnergyDistributionEnforcement(environment: EnergyDistribut
     correctedEnergyDistributionSettings(environment.config().inverter_energy_distribution, correctionWarnings)
   );
   const workingModeCode = createMemo(() => environment.workingModeCode());
-  // Memos and not signals set by an effect: whoever reads the status in the update a DM or HECS round comes in
-  // (feeding does, feedSwitches.ts) gets that round's values, whichever effect runs first
+  // Memos, not signals set by an effect: the effects on one round run in changing order, so others would still
+  // read the old model, and SEP01 would be queued an update late, behind the EDF1 feeding sends on a DM050
   const machineModel = createMemo<MachineModelReading | undefined>(previous => {
     const round = environment.lastDecodedRound();
     if (round?.command !== "DM") return previous;
