@@ -482,7 +482,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["automatic_trading", "hold_margin_sek_per_kwh"],
         "Hold margin",
-        `A quarter is held only if that gains at least this much per kWh the hold draws from the grid in it (the house, the extra grid draw and the battery's net). Higher holds less, where the gain is clear; lower also holds marginal quarters that the extra grid draw or a forecast miss can turn into a loss. In the #84 backtest 0.2 was positive in every winter at every extra draw from 0 to 150 W; 0.1 lost in some winter from 50 W up. Applies from the next plan run. ${describePlannerKnobBounds("hold_margin_sek_per_kwh")}`,
+        `A quarter, or a run of quarters that only pays as one window, is held only if that gains at least this much per kWh the hold draws from the grid in it (the house, the extra grid draw and the battery's net). Higher holds less, where the gain is clear; lower also holds marginal quarters that the extra grid draw or a forecast miss can turn into a loss. In the #84 backtest 0.2 was positive in every winter at every extra draw from 0 to 150 W; 0.1 lost in some winter from 50 W up. Applies from the next plan run. ${describePlannerKnobBounds("hold_margin_sek_per_kwh")}`,
         plannerKnobInput("hold_margin_sek_per_kwh")
       ),
       f(
@@ -494,7 +494,7 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
       f(
         ["automatic_trading", "hold_bridge_minutes"],
         "Hold through gaps up to",
-        `A gap this long or shorter between two holds is held through when that costs at most the fragmentation tolerance per window, so one window replaces two. 0 = never. Applies from the next plan run. ${describePlannerKnobBounds("hold_bridge_minutes")}`,
+        `A gap this long or shorter between two holds is held through even at a loss, up to the fragmentation tolerance per window, so one window replaces two. A gap of any length is held through where that pays the hold margin, whatever this says; 0 = only there. Longer means fewer windows and grid switches for a small cost each. Applies from the next plan run. ${describePlannerKnobBounds("hold_bridge_minutes")}`,
         plannerKnobInput("hold_bridge_minutes")
       ),
       f(

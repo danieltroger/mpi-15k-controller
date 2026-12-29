@@ -183,24 +183,25 @@ check(
   const lateReplanMs = testDayStartMs + 29 * HOUR_MS + 7 * MINUTE_MS;
   const longMinimum = nightInput(lateReplanMs, {
     socPercent: socAt(planA, lateReplanMs),
-    knobs: { hold_min_window_minutes: 240 },
+    // Longer than the dark hours left before the sun at 09:00, so no run of new holds can fill it
+    knobs: { hold_min_window_minutes: 300 },
   });
   const fresh = generatePlan(longMinimum);
   const replan = replanAroundRunningWindows(longMinimum, activeOwnedEntries(trader.ctx, lateReplanMs));
   check(
-    "05:07, a 240 min minimum: a fresh plan holds nothing tonight (05:00–06:00 is too short)",
+    "05:07, a 300 min minimum: a fresh plan holds nothing tonight (05:00–09:00 is too short)",
     !fresh.buys.some(window => window.hold && window.startMs < NIGHT_END_MS),
     `(${describeWindows(fresh.buys)})`
   );
   check(
-    "05:07, a 240 min minimum: the running hold still holds on to 06:00",
+    "05:07, a 300 min minimum: the running hold still holds on to 06:00",
     replan.result.buys.some(window => window.hold && window.startMs === HOLD_START_MS && window.endMs === NIGHT_END_MS),
     `(${describeWindows(replan.result.buys)})`
   );
   check(
-    "05:07, a 240 min minimum: new holds still need 4 h (tomorrow's 2 h night isn't held)",
+    "05:07, a 300 min minimum: new holds still need 5 h",
     replan.result.buys.every(
-      window => !window.hold || window.startMs === HOLD_START_MS || window.endMs - window.startMs >= 240 * MINUTE_MS
+      window => !window.hold || window.startMs === HOLD_START_MS || window.endMs - window.startMs >= 300 * MINUTE_MS
     ),
     `(${describeWindows(replan.result.buys)})`
   );

@@ -14,6 +14,7 @@ import {
   finishSelftest,
   HOUR_MS,
   mkPrices,
+  seededRandom,
   testDayStartMs,
   withTerminalValue,
 } from "./plannerSelftestFixtures.ts";
@@ -200,6 +201,37 @@ const EXPECTED_SPOT = 1.4;
   check(
     "empty battery: holds never overlap the block",
     !!block && holds.every(window => window.endMs <= block.startMs || window.startMs >= block.endMs)
+  );
+}
+
+// ---------- Whole plans with trades: holding never leaves one worth less than without holds ----------
+{
+  // Arbitrage at jumpy prices leaves sells under min_window_minutes that aren't written: holds judged against
+  // them before they are dropped lost up to 3 SEK in 1 of 70 of these
+  const random = seededRandom(29);
+  const between = (low: number, high: number) => low + random() * (high - low);
+  const planCount = 200;
+  let droppedSells = 0;
+  let worstSek = Infinity;
+  for (let planIndex = 0; planIndex < planCount; planIndex++) {
+    const blockSpots = Array.from({ length: 12 }, () => between(0, 4));
+    const jitterSek = between(0, 0.6);
+    const houseW = between(200, 1500);
+    const input: PlannerInput = {
+      ...fullBatteryNight({ min_window_minutes: 30, hold_overhead_watts: 170 }, { socPercent: between(20, 90) }),
+      prices: mkPrices(36, hour => blockSpots[Math.floor(hour / 3)] + jitterSek * random()),
+      solarWattsAt: () => 0,
+      houseLoadWattsAt: () => houseW,
+    };
+    const holding = generatePlan(input);
+    const without = generatePlan({ ...input, knobs: { ...input.knobs, hold_enabled: false } });
+    if (holding.notes.some(note => /^Dropped \d+ sell window/.test(note))) droppedSells++;
+    worstSek = Math.min(worstSek, planValue(holding) - planValue(without));
+  }
+  check(
+    `${planCount} plans with trades: holds on is never worth less than off (to the projection's rounding)`,
+    worstSek > -0.21 && droppedSells > 0,
+    `(worst ${worstSek.toFixed(1)} SEK; ${droppedSells} plans dropped short sells)`
   );
 }
 
