@@ -173,7 +173,8 @@ export type HorizonValuation = {
   /** Spot assumed for the unpriced constraint tail */
   tailSpot: number;
   /**
-   * SEK credited per DC kWh still above the emergency floor when the simulation ends (terminalValue.ts);
+   * SEK credited per DC kWh still above the emergency floor (or a lower start, creditedFromWh) when the
+   * simulation ends (terminalValue.ts);
    * 0 = the energy left at the end is worth nothing
    */
   endEnergySekPerKwh: number;
@@ -302,7 +303,7 @@ export type SimResult = {
   autoExportWh: number;
   /** Everything drawn from the grid: the shortfall below, plus what buy windows draw for the battery and the house */
   importWh: number;
-  /** The import an empty battery forces (the house's deficit at the emergency floor) — what pre-buying averts */
+  /** The import an empty battery forces (the house's deficit at the emergency floor or below it) — what pre-buying averts */
   shortfallImportWh: number;
   boughtWh: number;
   /** Grid charge bought in each slot after the power limit and full-battery cutoff. */

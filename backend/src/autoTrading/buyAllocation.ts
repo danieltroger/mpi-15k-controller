@@ -8,7 +8,7 @@
  * terminal_value_min_saving_sek_per_kwh. All trial on the candidate schedule in place.
  */
 
-import { gridChargeWatts, overlapsVeto, simulate } from "./simulate.ts";
+import { gridChargeWatts, overlapsVeto, simulate, startsBelowFloor } from "./simulate.ts";
 import { preBuyWithTerminalValue } from "./blockBuying.ts";
 import { mergeAcceptedSlots } from "./planWindows.ts";
 import { SLOT_MS } from "./slotDuration.ts";
@@ -195,7 +195,7 @@ function preBuyAgainstUnavoidableImport(
   resultSoFar: SimResult,
   notes: string[]
 ): { result: SimResult; acceptedBuy: number[] } {
-  const { input, slots, sellW, buyW, valuation, feasibleVsBase } = context;
+  const { input, slots, sellW, buyW, valuation } = context;
   const knobs = input.knobs;
   let current = resultSoFar;
   const acceptedBuy: number[] = [];
@@ -203,22 +203,63 @@ function preBuyAgainstUnavoidableImport(
     notes.push(
       `Projected unavoidable import of ${(current.importWh / 1000).toFixed(1)} kWh — evaluating pre-buying at cheap hours`
     );
-    for (const slotIndex of preBuyCandidates(context)) {
-      if (sellW[slotIndex] > 0) continue;
-      buyW[slotIndex] = knobs.max_buy_power_watts;
-      const trial = simulate(input, slots, sellW, buyW, valuation);
-      const gain = trial.revenueSek - current.revenueSek;
-      const extraBoughtKwh = (trial.boughtWh - current.boughtWh) / 1000;
-      if (feasibleVsBase(trial) && extraBoughtKwh > 0 && gain / extraBoughtKwh >= knobs.min_buy_saving_sek_per_kwh) {
-        current = trial;
-        acceptedBuy.push(slotIndex);
-      } else {
-        buyW[slotIndex] = 0;
+    let group: ReturnType<typeof groupOutOfEmptyBattery>;
+    do {
+      // A group at the cheap end of a day leaves the battery empty until then: room for another before its dear hours
+      group = startsBelowFloor(input) ? groupOutOfEmptyBattery(context, current) : undefined;
+      if (group) {
+        current = group.result;
+        acceptedBuy.push(...group.slotIndexes);
       }
-      if (current.importWh < 500) break;
-    }
+      for (const slotIndex of preBuyCandidates(context)) {
+        if (sellW[slotIndex] > 0 || buyW[slotIndex] > 0) continue;
+        buyW[slotIndex] = knobs.max_buy_power_watts;
+        const trial = simulate(input, slots, sellW, buyW, valuation);
+        if (buyPays(context, current, trial)) {
+          current = trial;
+          acceptedBuy.push(slotIndex);
+        } else {
+          buyW[slotIndex] = 0;
+        }
+        if (current.importWh < 500) break;
+      }
+    } while (group);
   }
   return { result: current, acceptedBuy };
+}
+
+/**
+ * For a battery that starts below the emergency floor (startsBelowFloor): the smallest group of the cheapest quarters
+ * that pays together, among those the plan so far still has below the floor. One quarter alone may not pay there.
+ * Leaves the group's power in context.buyW; undefined when none pays.
+ */
+function groupOutOfEmptyBattery(
+  context: AllocationContext,
+  current: SimResult
+): { result: SimResult; slotIndexes: number[] } | undefined {
+  const { input, slots, sellW, buyW, valuation } = context;
+  const floorWh = (input.knobs.emergency_soc_floor_percent / 100) * input.capacityWh;
+  const slotIndexes: number[] = [];
+  for (const slotIndex of preBuyCandidates(context)) {
+    if (buyW[slotIndex] > 0 || current.socAfterSlot[slotIndex] >= floorWh) continue;
+    buyW[slotIndex] = input.knobs.max_buy_power_watts;
+    slotIndexes.push(slotIndex);
+    const result = simulate(input, slots, sellW, buyW, valuation);
+    if (buyPays(context, current, result)) return { result, slotIndexes };
+  }
+  for (const slotIndex of slotIndexes) buyW[slotIndex] = 0;
+  return undefined;
+}
+
+/** Whether what a trial buys on top of the current plan is feasible and saves min_buy_saving_sek_per_kwh a kWh */
+function buyPays(context: AllocationContext, current: SimResult, trial: SimResult): boolean {
+  const gain = trial.revenueSek - current.revenueSek;
+  const extraBoughtKwh = (trial.boughtWh - current.boughtWh) / 1000;
+  return (
+    context.feasibleVsBase(trial) &&
+    extraBoughtKwh > 0 &&
+    gain / extraBoughtKwh >= context.input.knobs.min_buy_saving_sek_per_kwh
+  );
 }
 
 /** Pre-buy candidates, cheapest first: priced, not selling, outside fixed sells and buy vetoes */

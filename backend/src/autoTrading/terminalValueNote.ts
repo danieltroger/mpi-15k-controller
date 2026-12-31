@@ -1,7 +1,9 @@
 /**
  * The plan note on the terminal value (terminalValue.ts, terminalValueSolar.ts), which the Trading page shows with
- * the plan's other notes. Pure (type-only imports).
+ * the plan's other notes. Pure.
  */
+import { startsBelowFloor } from "./simulate.ts";
+import { creditedFromWh } from "./terminalValueSolar.ts";
 import type { HorizonValuation, PlannerInput, SimResult } from "./planner.types.ts";
 import type { TerminalValuationResult } from "./terminalValue.ts";
 
@@ -20,7 +22,10 @@ export function terminalValueNote(
   if (!valuation) return undefined;
   const refill = horizon.solarRefill;
   const leftKwh = endEnergyLeftKwh(input, valuation.endEnergySekPerKwh, horizon, finalResult);
-  const leftOver = `the ${leftKwh.toFixed(1)} kWh left above the emergency floor are worth ${finalResult.endEnergyValueSek.toFixed(1)} SEK, not counted in the revenue figures`;
+  const creditedFrom = startsBelowFloor(input)
+    ? `the battery's starting level (${input.socPercent.toFixed(1)} %)`
+    : "the emergency floor";
+  const leftOver = `the ${leftKwh.toFixed(1)} kWh left above ${creditedFrom} are worth ${finalResult.endEnergyValueSek.toFixed(1)} SEK, not counted in the revenue figures`;
   if (!refill) {
     return `End-of-plan energy valued at ${valuation.endEnergySekPerKwh.toFixed(2)} SEK/kWh (${valuation.basis}): ${leftOver}`;
   }
@@ -30,7 +35,7 @@ export function terminalValueNote(
 }
 
 /**
- * The kWh above the emergency floor the plan ends with. Without a solar refill read back from the credit, as the
+ * The kWh the plan ends with above creditedFromWh. Without a solar refill read back from the credit, as the
  * note always did, so such a plan's note stays the same to the character.
  */
 function endEnergyLeftKwh(
@@ -40,6 +45,5 @@ function endEnergyLeftKwh(
   finalResult: SimResult
 ): number {
   if (!horizon.solarRefill) return endEnergySekPerKwh > 0 ? finalResult.endEnergyValueSek / endEnergySekPerKwh : 0;
-  const emergencyFloorWh = (input.knobs.emergency_soc_floor_percent / 100) * input.capacityWh;
-  return Number.isFinite(finalResult.endSocWh) ? Math.max(0, finalResult.endSocWh - emergencyFloorWh) / 1000 : 0;
+  return Number.isFinite(finalResult.endSocWh) ? Math.max(0, finalResult.endSocWh - creditedFromWh(input)) / 1000 : 0;
 }

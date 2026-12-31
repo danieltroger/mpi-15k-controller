@@ -5,10 +5,16 @@
  * a few milliseconds of one without the terminal value.
  */
 
-import { GRID_CHARGE_UP_TO_SOC_FRACTION, gridChargeWatts, overlapsVeto, simulate } from "./simulate.ts";
+import {
+  GRID_CHARGE_UP_TO_SOC_FRACTION,
+  gridChargeWatts,
+  overlapsVeto,
+  simulate,
+  startsBelowFloor,
+} from "./simulate.ts";
 import { committedChargeWh } from "./runningBuy.ts";
 import { SLOT_MS } from "./slotDuration.ts";
-import type { AllocationContext, PreBuyResult, SimResult, Slot } from "./planner.types.ts";
+import type { AllocationContext, PlannerInput, PreBuyResult, SimResult, Slot } from "./planner.types.ts";
 
 /**
  * Pre-buying with a terminal value, in contiguous blocks (bestBuyBlock). A buy that adds stock "pays" through
@@ -265,6 +271,7 @@ function blockFromStart(
     // Keep searching until their block has reached the expensive shortfall it can displace.
     if (
       input.runningBuy &&
+      !chargingUpToFloor(input, trial, setUpToIndex) &&
       trial.revenueSek <= previousRevenueSek &&
       (valuation.endEnergySekPerKwh > 0 || (best && best.netGainSek > 0))
     )
@@ -303,6 +310,12 @@ function blockFromStart(
   }
   for (let slotIndex = startIndex; slotIndex <= setUpToIndex; slotIndex++) buyW[slotIndex] = 0;
   return best;
+}
+
+/** Whether a block that ends with lastSlotIndex has only brought a battery that started below the emergency floor up to it */
+function chargingUpToFloor(input: PlannerInput, trial: SimResult, lastSlotIndex: number): boolean {
+  const floorWh = (input.knobs.emergency_soc_floor_percent / 100) * input.capacityWh;
+  return startsBelowFloor(input) && trial.socAfterSlot[lastSlotIndex] <= floorWh;
 }
 
 /** The lengths tried from one start: the minimum, then every lengthStep, and the free run's end */

@@ -148,19 +148,31 @@ export function marginalEndEnergySekPerKwh(
 }
 
 /**
- * What simulate credits for the energy the battery ends a plan with: V per DC kWh above the emergency floor, and
- * with a solar refill its sekPerKwh above fromWh instead. Without one, exactly the flat credit the planner had
+ * From where the energy left at the end is credited (Wh): the emergency floor, or the level of a battery that starts
+ * the plan below it. Without credit up to the floor each quarter charged there would look like a loss, and the block
+ * search would end a running charge of an empty battery at its first one. The real battery can use that energy
+ * later: it got below the floor by feeding the house.
+ */
+export function creditedFromWh(input: Pick<PlannerInput, "knobs" | "socPercent" | "capacityWh">): number {
+  const emergencyFloorWh = (input.knobs.emergency_soc_floor_percent / 100) * input.capacityWh;
+  const startWh = (input.socPercent / 100) * input.capacityWh;
+  return startWh < emergencyFloorWh ? startWh : emergencyFloorWh;
+}
+
+/**
+ * What simulate credits for the energy the battery ends a plan with: V per DC kWh above fromLevelWh (creditedFromWh),
+ * and with a solar refill its sekPerKwh above fromWh instead. Without one, exactly the flat credit the planner had
  * before the solar refill, to the bit.
  */
 export function endEnergyCreditSek(
   valuation: Pick<HorizonValuation, "endEnergySekPerKwh" | "solarRefill">,
   endSocWh: number,
-  emergencyFloorWh: number
+  fromLevelWh: number
 ): number {
   const refill = valuation.solarRefill;
-  if (!refill) return (Math.max(0, endSocWh - emergencyFloorWh) / 1000) * valuation.endEnergySekPerKwh;
-  const refillFromWh = Math.max(refill.fromWh, emergencyFloorWh);
-  const keptWh = Math.max(0, Math.min(endSocWh, refillFromWh) - emergencyFloorWh);
+  if (!refill) return (Math.max(0, endSocWh - fromLevelWh) / 1000) * valuation.endEnergySekPerKwh;
+  const refillFromWh = Math.max(refill.fromWh, fromLevelWh);
+  const keptWh = Math.max(0, Math.min(endSocWh, refillFromWh) - fromLevelWh);
   const refilledWh = Math.max(0, endSocWh - refillFromWh);
   return (keptWh / 1000) * valuation.endEnergySekPerKwh + (refilledWh / 1000) * refill.sekPerKwh;
 }
