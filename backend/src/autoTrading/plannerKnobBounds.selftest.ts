@@ -27,6 +27,7 @@ const CASES: { knobName: BoundedPlannerKnobName; inBounds: number; tooLow: numbe
   { knobName: "terminal_value_solar_lookahead_hours", inBounds: 24, tooLow: -12, tooHigh: 240 },
   { knobName: "terminal_value_solar_forecast_max_age_hours", inBounds: 6, tooLow: 0, tooHigh: 100 },
   { knobName: "grid_off_saving_watts", inBounds: 80, tooLow: -10, tooHigh: 500 },
+  { knobName: "grid_off_import_watts", inBounds: 70, tooLow: -10, tooHigh: 500 },
   { knobName: "hold_power_watts", inBounds: 200, tooLow: 20, tooHigh: 5000 },
   { knobName: "hold_overhead_watts", inBounds: 150, tooLow: -50, tooHigh: 2000 },
   // The one knob that may be negative (the battery still giving a little during a hold): clamped, not reset

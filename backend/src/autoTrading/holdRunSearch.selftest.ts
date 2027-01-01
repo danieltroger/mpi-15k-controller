@@ -126,9 +126,9 @@ const PASS_TRIALS = 400;
 
 // ---------- The reserve floor and the budget ----------
 {
-  // An empty battery and a hold that takes 40 W out of it: cheaper than idling, which imports the night feed too, but
+  // An empty battery and an idle draw a hold leaves on it: cheaper than idling, which imports the night feed too, but
   // every quarter drains the battery further below the floor than not trading at all
-  const empty = passFor({ ...cheapNight({ hold_net_dc_in_watts: -40 }), socPercent: 5 });
+  const empty = passFor({ ...cheapNight(), socPercent: 5, parasiticWatts: 80 });
   const emptyResult = allocateHolds(empty.context, empty.current).result;
   check(
     "a run that would breach the reserve further than without trades isn't held",

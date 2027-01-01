@@ -341,10 +341,11 @@ function decide(overrides: Partial<AutoGridOffSituation> = {}): AutoGridOffDecis
   );
   const olderTrading = { ...default_config.automatic_trading } as Partial<Config["automatic_trading"]>;
   delete olderTrading.grid_off_saving_watts;
+  delete olderTrading.grid_off_import_watts;
+  const mergedTrading = mergeWithDefaults({ automatic_trading: olderTrading } as Partial<Config>).automatic_trading;
   check(
-    "an older automatic_trading picks up grid_off_saving_watts (45 W)",
-    mergeWithDefaults({ automatic_trading: olderTrading } as Partial<Config>).automatic_trading
-      .grid_off_saving_watts === 45
+    "an older automatic_trading picks up grid_off_saving_watts (45 W) and grid_off_import_watts (0 W, the plans as before)",
+    mergedTrading.grid_off_saving_watts === 45 && mergedTrading.grid_off_import_watts === 0
   );
 }
 
