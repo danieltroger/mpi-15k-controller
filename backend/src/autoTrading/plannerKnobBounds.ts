@@ -190,10 +190,12 @@ export const PLANNER_KNOB_BOUNDS = {
   // net DC-in), so a hold the overhead or a forecast miss turns into a loss stays out. The denominator used to be
   // the house plus the ledger's idle draw: ~0 W live but 140 W in the backtest's planner, so the live margin was
   // ~20 % laxer than the one backtested. In the #84 backtest 0.2 was positive in every winter at every overhead
-  // from 0 to 150 W; 0.1 lost in some winter from 50 W up, and 0 up to ~140 SEK. Those runs had the hold figures of
-  // 2025-26. With what live holds measure and the import off the grid counted (hold_overhead_watts 280,
-  // hold_net_dc_in_watts -30, grid_off_import_watts 70) it is the other way round: over the winters 22-23 → 25-26 a
-  // margin of 0.2 comes out ~6 SEK a winter behind the old figures at 0.2, 0.1 ~12 ahead and 0 ~29.
+  // from 0 to 150 W; 0.1 lost in some winter from 50 W up, and 0 up to ~140 SEK. In the #99 backtest (automatic
+  // grid-off on, holds and the meter as measured live, winters 22-23 → 25-26) 0 is what earns, whichever figures the
+  // planner has: against 0.2 with the hold figures of 2025-26 it gains 30 ± 14 SEK a winter with those same figures
+  // and 28 ± 14 with the measured ones (hold_overhead_watts 280, hold_net_dc_in_watts -30, grid_off_import_watts 70).
+  // At 0.2 the measured ones gain nothing (-6 ± 13). They are the insurance that goes with 0: if a hold draws 50 W more
+  // than measured, 0 loses ~9 SEK a season with the old figures and still gains ~6 with the measured ones (one run).
   hold_margin_sek_per_kwh: { defaultValue: 0.2, min: 0, max: 1, unit: "SEK/kWh", step: 0.05 },
   // Hold runs shorter than this are dropped: each window is an EDB1/EDB0 pair and two charge-current writes.
   // 30–60 min with 30 min bridging gave 0.5–0.7 windows a day at the same value as 15 min.

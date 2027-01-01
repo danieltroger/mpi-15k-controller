@@ -101,6 +101,29 @@ const HOUSE_W = 400;
   );
 }
 
+// ---------- The quarter off the grid in which the battery reaches the floor pays the import too, once ----------
+{
+  // 5.1 % is 65 Wh above the floor and the quarter takes 150 Wh; no entry margin, so that it may start off the grid
+  const run = (knobs: Partial<PlannerKnobs>) => {
+    const input = winterDay(knobs, { socPercent: 5.1 });
+    input.knobs.grid_off.switch_on_soc_margin_percent = 0;
+    const slots = buildSlots(input).slice(0, 1);
+    return { input, slots, result: simulate(input, slots, [0], [0], { tailSpot: 0.6, endEnergySekPerKwh: 1.9 }) };
+  };
+  const without = run({});
+  const { input, slots, result } = run(OFF_GRID_IMPORT);
+  const buyPriceSek = (slots[0].spot! + input.knobs.buy_surcharges_sek_per_kwh) * input.knobs.vat_multiplier;
+  const paidSek = without.result.revenueSek - result.revenueSek;
+  check(
+    "import: off the grid down to the floor it is paid once, on top of what the house draws there",
+    result.offGridHours === 0.25 &&
+      result.importWh > 0 &&
+      Math.abs(result.endSocWh - 0.05 * input.capacityWh) < 1e-6 &&
+      Math.abs(paidSek - ((70 * 0.25) / 1000) * buyPriceSek) < 1e-9,
+    `(${result.offGridHours} h off the grid, ${result.importWh.toFixed(0)} Wh for the house, ${paidSek.toFixed(4)} SEK)`
+  );
+}
+
 // ---------- …so a hold competes with a dearer idle quarter ----------
 {
   const nightSpot = 0.45;
@@ -158,6 +181,22 @@ const HOUSE_W = 400;
     "…and the quarter after it imports what a quarter at the floor does, no lift on top",
     Math.abs(quarterAfterWh - quarterAtFloorWh) < 1e-6,
     `(${quarterAfterWh.toFixed(1)} vs ${quarterAtFloorWh.toFixed(1)} Wh)`
+  );
+}
+
+// ---------- …and in a quarter that has begun, the floor leaves what the rest of it can take ----------
+{
+  // 5 min left at 5.01 %: the 6.5 Wh above the floor would last 13 min at 30 W, but not a whole quarter
+  const input = winterDay(MEASURED_HOLD, { autoGridOff: false, socPercent: 5.01 });
+  input.nowMs += 10 * 60_000;
+  const slots = buildSlots(input).slice(0, 1);
+  slots[0].holdW = 100;
+  const held = simulate(input, slots, [0], [0], { tailSpot: 0.6, endEnergySekPerKwh: 1.9 });
+  const takenWh = 0.0501 * input.capacityWh - held.endSocWh;
+  check(
+    "a hold ten minutes into a quarter takes its 30 W for the 5 min left, the grid carries 250 W and the house",
+    Math.abs(takenWh - 30 / 12) < 1e-6 && Math.abs(held.importWh - (HOUSE_W + 250) / 12) < 1e-6,
+    `(${takenWh.toFixed(2)} Wh, import ${held.importWh.toFixed(1)} Wh)`
   );
 }
 

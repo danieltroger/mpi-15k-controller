@@ -94,12 +94,23 @@ check(
 );
 const knobs = plannerKnobsFromConfig({
   ...default_config,
-  automatic_trading: { ...default_config.automatic_trading, hold_power_watts: 5000, hold_bridge_minutes: -15 },
+  automatic_trading: {
+    ...default_config.automatic_trading,
+    hold_power_watts: 5000,
+    hold_bridge_minutes: -15,
+    hold_net_dc_in_watts: -30,
+    grid_off_import_watts: 900,
+  },
 });
 check(
   "plannerKnobsFromConfig hands the planner the clamped hold knobs",
   knobs.hold_power_watts === 300 && knobs.hold_bridge_minutes === PLANNER_KNOB_BOUNDS.hold_bridge_minutes.defaultValue,
   `(${knobs.hold_power_watts} W, ${knobs.hold_bridge_minutes} min)`
+);
+check(
+  "…a hold that takes from the battery as it is set, and the meter's import off the grid clamped",
+  knobs.hold_net_dc_in_watts === -30 && knobs.grid_off_import_watts === PLANNER_KNOB_BOUNDS.grid_off_import_watts.max,
+  `(${knobs.hold_net_dc_in_watts} W, ${knobs.grid_off_import_watts} W)`
 );
 const gridOffKnobs = plannerKnobsFromConfig({
   ...default_config,
