@@ -1,8 +1,9 @@
 /**
  * Self-test of plans made with the battery below emergency_soc_floor_percent (simulateBelowFloor.selftest.ts: what the
  * simulation does there). Before, one idle quarter put the battery at the floor, and on 2026-12-31 a re-plan just
- * before the night's cheapest quarter dropped the buy there. The first quarters of a charge now only bring the battery
- * up to the floor, so the buy passes that judge quarters one by one have to look past them.
+ * before the night's cheapest quarter dropped the buy there. What the first quarters of a charge bring in must count
+ * as usable below the floor too: if it didn't, they would look like a loss to the buy passes, which judge a charge
+ * quarter by quarter.
  * Run from backend/ with:
  *   yarn node src/autoTrading/emptyBatteryPlan.selftest.ts
  */
@@ -43,8 +44,8 @@ const FLOOR_PERCENT = 5;
 }
 
 // ---------- A buy of ours running that night, with a car taking most of the power ----------
-// Re-planned at 01:55 with the charge limited to 3 kW until 03:55 (observedCharge.ts). The first quarters only bring
-// the battery up to the floor, which alone doesn't pay: the plan must look past them instead of ending the charge
+// Re-planned at 01:55 with the charge limited to 3 kW until 03:55 (observedCharge.ts). The first quarters don't even
+// bring the battery up to the floor, and the plan must not end the charge for that
 for (const expectedSpot of [1.393, 0.6]) {
   const weakCharge: PlannerInput = {
     ...newYearsEveInput(1.07, expectedSpot),
@@ -88,9 +89,9 @@ for (const expectedSpot of [1.393, 0.6]) {
 }
 
 // ---------- Two days of 3 to 6 SEK in December 2022, without a terminal value ----------
-// The buys are then tried quarter by quarter, and one alone mostly lifts the battery to the floor: each was refused,
-// where a few together pay well before the dear hours. On the 10th the last hour is the cheapest, so the first group
-// goes there and the morning needs one of its own
+// The buys are then tried quarter by quarter, and one alone mostly brings the battery up to the floor: it must pay by
+// itself, or nothing is bought before the dear hours. On the 10th the last hour is the cheapest, and the morning must
+// get its buy all the same
 for (const { nowMs, socPercent, houseWatts, hourlySpots } of [
   {
     nowMs: Date.parse("2022-12-16T05:41:00Z"),

@@ -25,7 +25,7 @@ import {
   offGridSocBands,
   offGridWindowGaps,
 } from "./simulateGridOff.ts";
-import { creditedFromWh, endEnergyCreditSek } from "./terminalValueSolar.ts";
+import { endEnergyCreditSek } from "./terminalValueSolar.ts";
 import type { HorizonValuation, PlannerInput, PlannerKnobs, SimResult, Slot } from "./planner.types.ts";
 
 /** A buy slot grid-charges only while the battery starts it below this share of its capacity */
@@ -42,7 +42,10 @@ export function simulate(
   const calibration = knobs.meter_calibration;
   const cap = input.capacityWh;
   const floorRuntimeWh = (knobs.runtime_soc_floor_percent / 100) * cap;
-  const floorEmergencyWh = (knobs.emergency_soc_floor_percent / 100) * cap;
+  // Where the battery counts as empty: the floor, or the level the plan starts from when that is lower. The real battery
+  // kept feeding the house from 5 % down to 1 % on 2026-12-31, and lifting it to the floor for free made a re-plan skip
+  // the night's cheapest quarter
+  const floorEmergencyWh = (Math.min(knobs.emergency_soc_floor_percent, input.socPercent) / 100) * cap;
   // The runtime's SOC gate (scheduledBuyDecision.ts) stays latched across idle quarters and
   // holds. A setting above 100% intentionally leaves charging unrestricted.
   const stopPercent = input.runningBuyReplanEnabled ? knobs.only_buy_below_soc : undefined;
@@ -222,10 +225,6 @@ export function simulate(
       netBattW >= 0
         ? netBattW * knobs.charge_efficiency * balanceHours
         : (netBattW / knobs.discharge_efficiency) * balanceHours;
-    // Where the battery stops supplying the house: the emergency floor, or the level it already has below it, which
-    // only a charge raises. Simplified: on the grid the real battery feeds the house on below the floor, down to the
-    // inverter's low-voltage cut-off
-    const emptyWh = Math.min(floorEmergencyWh, socWh);
     socWh += deltaWh;
 
     if (socWh > cap) {
@@ -237,13 +236,13 @@ export function simulate(
       overflowW = overflowInBatteryWh / knobs.charge_efficiency / balanceHours;
       socWh = cap;
     }
-    if (socWh < emptyWh) {
+    if (socWh < floorEmergencyWh) {
       // Battery can't go lower — the house pulls the deficit from the grid (unavoidable import)
-      const deficitWh = emptyWh - socWh;
+      const deficitWh = floorEmergencyWh - socWh;
       const importedForHouseWh = deficitWh * knobs.discharge_efficiency;
       slotImportWh += importedForHouseWh;
       shortfallImportWh += importedForHouseWh;
-      socWh = emptyWh;
+      socWh = floorEmergencyWh;
       meterExtraImportW +=
         passThroughExtraImportWatts(importedForHouseWh / balanceHours, -netBattW, calibration) *
         (balanceHours / slot.durationH);
@@ -280,7 +279,7 @@ export function simulate(
   // the revenue must stay a number then, as it does without the credit
   const endEnergyValueSek =
     valuation.endEnergySekPerKwh > 0 && Number.isFinite(socWh)
-      ? endEnergyCreditSek(valuation, socWh, creditedFromWh(input))
+      ? endEnergyCreditSek(valuation, socWh, floorEmergencyWh)
       : 0;
   if (endEnergyValueSek) revenueSek += endEnergyValueSek;
 
@@ -302,15 +301,6 @@ export function simulate(
     endEnergyValueSek,
     offGridHours,
   };
-}
-
-/**
- * Whether the battery starts the plan below the emergency floor. The first energy charged then only brings it up to
- * the floor, where the house can't use it within the plan, so a quarter may cost more than it adds while the ones
- * after it pay: a pass that judges quarters one by one has to look past those.
- */
-export function startsBelowFloor({ knobs, socPercent }: Pick<PlannerInput, "knobs" | "socPercent">): boolean {
-  return socPercent < knobs.emergency_soc_floor_percent;
 }
 
 /** While forecast PV covers the house a forecast miss costs minutes of import instead of
