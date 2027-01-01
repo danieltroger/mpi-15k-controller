@@ -204,6 +204,56 @@ const EXPECTED_SPOT = 1.4;
   );
 }
 
+// A profitable isolated quarter protects the reserve margin of a later half-hour hold.
+// Once the isolated quarter is dropped, the trickle can't cover the inverter's idle draw.
+{
+  const range = (start: number, end: number) => ({
+    startMs: testDayStartMs + (start * HOUR_MS) / 4,
+    endMs: testDayStartMs + (end * HOUR_MS) / 4,
+  });
+  const runningHold = { ...range(-2, 1), watts: 100 };
+  const input = withTerminalValue(
+    {
+      nowMs: testDayStartMs,
+      prices: mkPrices(1.75, hour => [0, 2, -0.1, 2, 2, 0.5, 0.5][hour * 4]),
+      knobs: {
+        ...baseKnobs,
+        hold_enabled: true,
+        planner_soc_floor_percent: 10,
+        runtime_soc_floor_percent: 5,
+        min_buy_saving_sek_per_kwh: 5,
+        terminal_value_min_saving_sek_per_kwh: 5,
+      },
+      houseLoadWattsAt: () => 400,
+      solarWattsAt: () => 0,
+      parasiticWatts: 100,
+      socPercent: 5,
+      capacityWh: 20000,
+      constraintTailHours: 0,
+      fixedSells: [],
+      fixedBuys: [],
+      sellVetoWindows: [],
+      buyVetoWindows: [range(1, 2), range(3, 5)],
+      runningBuyReplanEnabled: true,
+      runningHold,
+    },
+    1.2
+  );
+  const base = projectWithFixedWindows(input);
+  const planned = generatePlan(input);
+  const replay = projectWithFixedWindows({ ...input, runningHold: undefined, fixedBuys: planned.buys });
+  check(
+    "dropping a short hold cannot deepen a reserve breach or remove the running hold",
+    replay.violationWh <= base.violationWh + 1 &&
+      replay.totalValueSek === planned.totalValueSek &&
+      planned.buys.length === 1 &&
+      planned.buys[0].hold === true &&
+      planned.buys[0].startMs === runningHold.startMs &&
+      planned.buys[0].endMs === runningHold.endMs,
+    `(${base.violationWh.toFixed(1)} → ${replay.violationWh.toFixed(1)} Wh·slots)`
+  );
+}
+
 // ---------- Whole plans with trades: holding never leaves one worth less than without holds ----------
 {
   // Arbitrage at jumpy prices leaves sells under min_window_minutes that aren't written: holds judged against
