@@ -42,7 +42,10 @@ export function simulate(
   const calibration = knobs.meter_calibration;
   const cap = input.capacityWh;
   const floorRuntimeWh = (knobs.runtime_soc_floor_percent / 100) * cap;
-  const floorEmergencyWh = (knobs.emergency_soc_floor_percent / 100) * cap;
+  // Where the battery counts as empty: the floor, or the level the plan starts from when that is lower. The real battery
+  // kept feeding the house from 5 % down to 1 % on 2026-12-31, and lifting it to the floor for free made a re-plan skip
+  // the night's cheapest quarter
+  const floorEmergencyWh = (Math.min(knobs.emergency_soc_floor_percent, input.socPercent) / 100) * cap;
   // The runtime's SOC gate (scheduledBuyDecision.ts) stays latched across idle quarters and
   // holds. A setting above 100% intentionally leaves charging unrestricted.
   const stopPercent = input.runningBuyReplanEnabled ? knobs.only_buy_below_soc : undefined;
