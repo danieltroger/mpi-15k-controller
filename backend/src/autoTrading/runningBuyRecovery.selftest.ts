@@ -1,4 +1,5 @@
 /** Real plan and guard recovery, with local state, a fake clock and stubbed weather and prices. */
+import { mock } from "node:test";
 import { runPlan, runPlanWithRecovery } from "./planRun.ts";
 import { check, finishSelftest, HOUR_MS } from "./plannerSelftestFixtures.ts";
 import { runGuard } from "./reserveGuard.ts";
@@ -9,7 +10,6 @@ import {
   iso,
   KEY,
   limited,
-  NOW,
   PRICES,
   trader,
   withTemporaryStore,
@@ -24,10 +24,9 @@ await withTemporaryStore(testRecovery);
 finishSelftest();
 
 async function testRecovery() {
-  Date.now = () => NOW;
   await testDeniedGate();
   await testPowerEdit();
-  Date.now = () => DAILY;
+  mock.timers.setTime(DAILY);
   await testDailyDeletion();
   await testAreaEdit();
   await testRepeatedEdits();
@@ -168,12 +167,10 @@ async function testRepeatedEdits() {
 
 async function testProtectedWrites() {
   globalThis.fetch = async url => (String(url).includes("/prices/") ? published(String(url)) : darkWeather());
-  let time = DAILY;
-  Date.now = () => time;
   const ctx = trader();
   // Advance the clock after the planner input captured nowMs, before the final write check.
   ctx.buyStepDownStarted = () => {
-    time = DAILY + SLOT_MS;
+    mock.timers.setTime(DAILY + SLOT_MS);
     return false;
   };
   const result = await runPlanWithRecovery(ctx, "daily", true);
@@ -196,7 +193,7 @@ async function testProtectedWrites() {
   guard.state.owned_entries.selling = sell;
   let reads = 0;
   guard.buyStepDownStarted = () => {
-    if (++reads === 2) time += SLOT_MS;
+    if (++reads === 2) mock.timers.tick(SLOT_MS);
     return false;
   };
   await runGuard(guard);
