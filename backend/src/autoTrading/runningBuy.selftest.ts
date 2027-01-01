@@ -140,6 +140,19 @@ function run() {
     );
   }
   const ending = activeUntil(QUARTER_END);
+  const saturated = replanAroundRunningWindows(
+    {
+      ...normal,
+      observedChargeLimit: { watts: 0, untilMs: NOW + 4 * HOUR_MS },
+    },
+    original
+  );
+  check(
+    "no spare phase capacity leaves the original buy in place without crediting its energy",
+    saturated.keepOwned === original &&
+      saturated.result.buys.every(window => window.startMs > existingEnd) &&
+      saturated.result.socSeries[0].socPercent === normal.socPercent
+  );
   const gap = replanAroundRunningWindows(
     { ...normal, prices: normal.prices.filter((_, index) => index !== 2) },
     original

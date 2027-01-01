@@ -69,11 +69,13 @@ export function runningBuyWriteRisk(replan: Replan, comparison?: Comparison): st
     return "the price quarter changed while planning";
   const next = replacementBuys(replan);
   const steppingDown = buyStepDownStarted || input.runningBuyStepDownStarted;
+  let protectedUntilMs = nowMs;
   // A separate schedule key can also extend a charge. Recheck the time here because
   // planning may have started before the two-minute cutoff.
   for (const fixed of input.fixedBuys) {
     if (fixed.startMs > nowMs || fixed.endMs <= input.nowMs || !charging(fixed.watts, input.knobs.hold_enabled))
       continue;
+    protectedUntilMs = Math.max(protectedUntilMs, fixed.endMs);
     if (!steppingDown && fixed.endMs - nowMs > PROTECT_END_MS) continue;
     const alreadyScheduled = replan.owned.buying[new Date(fixed.endMs).toISOString()];
     if (
@@ -83,12 +85,11 @@ export function runningBuyWriteRisk(replan: Replan, comparison?: Comparison): st
     )
       return "a manual charge is about to end";
   }
-  let hasRunningCharge = false;
   for (const [key, entry] of Object.entries(replan.owned.buying)) {
     const oldEnd = Date.parse(entry.end_time);
     if (Date.parse(key) > nowMs || oldEnd <= input.nowMs || !charging(entry.charging_power, input.knobs.hold_enabled))
       continue;
-    hasRunningCharge = true;
+    protectedUntilMs = Math.max(protectedUntilMs, oldEnd);
     const proposed = next[key];
     if (!proposed || proposed.charging_power !== entry.charging_power)
       return "a running charge would lose its start key or power";
@@ -99,7 +100,7 @@ export function runningBuyWriteRisk(replan: Replan, comparison?: Comparison): st
     if (Math.min(oldEnd, newEnd) - nowMs <= PROTECT_END_MS) return "a buy end is within two minutes";
     if (newEnd > oldEnd && input.buyTapering) return "the battery is tapering";
   }
-  if (hasRunningCharge && worsensReserve(replan, comparison)) {
+  if (protectedUntilMs > nowMs && worsensReserve(replan, protectedUntilMs, comparison)) {
     return "changing the schedule during a charge would worsen the projected reserve shortfall";
   }
   if (steppingDown) {
@@ -118,10 +119,18 @@ export function runningBuyWriteRisk(replan: Replan, comparison?: Comparison): st
  * breach the reserve. Check cuts and later sells against the full schedule being replaced.
  * The ordinary reserve guard only intervenes on sells. Use the planner's 1 Wh·slot tolerance.
  */
-function worsensReserve(replan: Replan, comparison?: Comparison) {
+function worsensReserve(replan: Replan, protectedUntilMs: number, comparison?: Comparison) {
   const previous = comparison?.existing ?? projectWithFixedWindows(withOwnedWindowsFixed(replan.input, replan.owned));
   const proposed = comparison?.proposed ?? projectReplacement(replan);
-  return proposed.violationWh > previous.violationWh + 1;
+  if (proposed.violationWh > previous.violationWh + 1) return true;
+  // Both projections use exactly the same price slots. A later cheap refill can improve the
+  // total while the battery runs out during the original window under a large house load.
+  return (
+    proposed.reserveBySlot?.some(
+      ({ startMs, shortfallWh }, index) =>
+        startMs < protectedUntilMs && shortfallWh > (previous.reserveBySlot?.[index].shortfallWh ?? 0) + 1
+    ) ?? false
+  );
 }
 
 function projectReplacement({ input, result, keepOwned }: Replan) {

@@ -4,6 +4,7 @@
  * All times in this fixture are Stockholm wall time on that day. No network or controller IO.
  */
 import { DEFAULT_METER_CALIBRATION } from "../grid/meterCalibrationBounds.ts";
+import { type ChargeHistory, observedChargeForPlan, recordChargeSample, SAMPLE_INTERVAL_MS } from "./observedCharge.ts";
 import { baseKnobs, check, finishSelftest, HOUR_MS, seededRandom } from "./plannerSelftestFixtures.ts";
 import { replanAroundRunningWindows } from "./replanAroundRunningWindows.ts";
 import { evaluateReplan } from "./runningBuyRuntime.ts";
@@ -50,6 +51,20 @@ function run() {
     protectedBuy.detail
   );
   const first = decide(start, original);
+  for (const watts of [0, 1500]) {
+    const heavyLoad = decide(
+      {
+        ...inputAt(at(1, 10), 9, watts),
+        houseLoadWattsAt: ms => (ms < INITIAL_END ? 11000 : 500),
+      },
+      original
+    );
+    check(
+      `a later refill cannot justify exhausting the reserve during an 11 kW load (${watts} W available)`,
+      heavyLoad.end >= INITIAL_END,
+      heavyLoad.detail
+    );
+  }
   check(
     "the first check extends a charge starved by an EV under its original key",
     first.apply && first.end >= at(7, 15) && first.end <= at(8, 30) && first.missingKwh > 35,
@@ -121,12 +136,14 @@ function run() {
     normal.gaps === 0 && normal.edits <= 1 && normal.end >= INITIAL_END && normal.end <= at(4, 45),
     normal.detail
   );
-  const jitter = driveUntil(at(0, 0), true);
-  check(
-    "alternating 12,749 and 12,751 W does not repeatedly stretch and shrink the running window",
-    jitter.gaps === 0 && jitter.shortened === 0 && jitter.edits <= 3 && jitter.soc >= 88,
-    jitter.detail
-  );
+  for (const amplitude of [1, 250]) {
+    const jitter = driveUntil(at(0, 0), amplitude);
+    check(
+      `alternating 12,750 ± ${amplitude} W each quarter does not repeatedly stretch and shrink the running window`,
+      jitter.gaps === 0 && jitter.shortened === 0 && jitter.edits <= 3 && jitter.soc >= 88,
+      jitter.detail
+    );
+  }
   finishSelftest();
 }
 
@@ -211,35 +228,40 @@ function decide(input: PlannerInput, owned: Owned) {
   return { apply: gate.apply, schedule, end, expectedKwh, charges, missingKwh: gate.missingKwh, detail };
 }
 
-/** Advance the battery by the energy the load really leaves, with the charge limit lagging the unplug by five minutes. */
-function driveUntil(unplugAt: number, thresholdJitter = false) {
+/** Sample every 30 s as the controller does, so the median, hysteresis and unplug lag all reach the replan. */
+function driveUntil(unplugAt: number, thresholdJitterW = 0) {
   const random = seededRandom(17);
+  let history: ChargeHistory = { samples: [] };
   let owned = initialSchedule();
   let end = INITIAL_END;
   let soc = 7.7;
   let gaps = 0;
   let shortened = 0;
   const edits: string[] = [];
-  for (let minute = BUY_START; minute < at(9, 0) && minute < end; minute += 60000) {
-    const limited = minute < unplugAt;
-    const watts = thresholdJitter ? 12750 : limited ? 3400 : SETPOINT_W;
-    if ((minute - MIDNIGHT) % SLOT_MS === 10 * 60000 && minute >= at(1, 10)) {
-      const observed = thresholdJitter
-        ? 12750 + (Math.floor((minute - MIDNIGHT) / SLOT_MS) % 2 ? 1 : -1)
-        : (minute < unplugAt + 5 * 60000 ? 3400 : 14600) + (random() - 0.5) * 250;
-      const proposal = decide(inputAt(minute, soc, observed), owned);
+  for (let tick = BUY_START; tick < at(9, 0) && tick < end; tick += SAMPLE_INTERVAL_MS) {
+    const limited = tick < unplugAt;
+    const watts = thresholdJitterW
+      ? 12750 + (Math.floor((tick - MIDNIGHT) / SLOT_MS) % 2 ? thresholdJitterW : -thresholdJitterW)
+      : (limited ? 3400 : 14600) + (random() - 0.5) * 250;
+    const live = { atMs: tick, watts, tapering: false };
+    history = recordChargeSample(history, live, SETPOINT_W);
+    if ((tick - MIDNIGHT) % SLOT_MS === 10 * 60000 && tick >= at(1, 10)) {
+      const observed = observedChargeForPlan(history, live, 4);
+      if (!observed.observedChargeLimit) throw new Error("Missing observation after warmup");
+      const proposal = decide({ ...inputAt(tick, soc, watts), ...observed }, owned);
       if (proposal.end < end) shortened++;
-      if (proposal.end !== end) edits.push(clock(minute) + "->" + clock(proposal.end));
+      if (proposal.end !== end) edits.push(clock(tick) + "->" + clock(proposal.end));
       owned = proposal.schedule;
       end = proposal.end;
       if (
         !Number.isFinite(end) ||
-        end <= minute ||
+        end <= tick ||
         Object.entries(owned.buying).some(([start, entry]) => entry.charging_power > 300 && Date.parse(start) > end)
       )
         gaps++;
     }
-    soc = Math.min(100, soc + ((watts * 0.95) / 60 / CAPACITY_WH) * 100);
+    const actualWatts = thresholdJitterW ? 12750 : limited ? 3400 : SETPOINT_W;
+    soc = Math.min(100, soc + ((actualWatts * 0.95 * SAMPLE_INTERVAL_MS) / HOUR_MS / CAPACITY_WH) * 100);
   }
   return {
     soc,

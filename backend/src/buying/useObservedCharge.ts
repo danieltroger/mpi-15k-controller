@@ -1,7 +1,7 @@
 import { type Accessor, createEffect, createMemo, onCleanup, untrack } from "solid-js";
 import { boundedTradingKnob } from "../autoTrading/plannerKnobs.ts";
 import {
-  type ChargeSample,
+  type ChargeHistory,
   type ObservedCharge,
   observedChargeForPlan,
   readChargeSample,
@@ -30,6 +30,12 @@ export function useObservedCharge(inputs: {
       boundedTradingKnob("running_buy_replan_interval_minutes", trading.running_buy_replan_interval_minutes) > 0
     );
   });
+  const hours = createMemo(() =>
+    enabled()
+      ? boundedTradingKnob("observed_charge_limit_hours", inputs.config().automatic_trading.observed_charge_limit_hours)
+      : 0
+  );
+  const maxBuyWatts = createMemo(() => (hours() > 0 ? inputs.config().automatic_trading.max_buy_power_watts : 0));
   const read = (nowMs: number) =>
     readChargeSample({
       nowMs,
@@ -39,28 +45,27 @@ export function useObservedCharge(inputs: {
       mqttValues,
       batteryCurrentAmps: batteryCurrentAmps(),
     });
-  let history: ChargeSample[] = [];
+  let history: ChargeHistory = { samples: [] };
   createEffect(() => {
-    if (!enabled()) return;
+    if (!enabled() || inputs.gridOffInForce()) return;
     // Samples taken under the old fuse limit cannot estimate headroom under the new one.
     maxGridAmps();
+    const request = maxBuyWatts();
     const sample = () => {
-      history = recordChargeSample(history, read(Date.now()));
+      history = recordChargeSample(history, read(Date.now()), request);
     };
     untrack(sample);
     const timer = setInterval(sample, SAMPLE_INTERVAL_MS);
     onCleanup(() => {
       clearInterval(timer);
-      history = [];
+      history = { samples: [] };
     });
   });
   return nowMs => {
     if (!enabled()) return {};
-    const hours = boundedTradingKnob(
-      "observed_charge_limit_hours",
-      inputs.config().automatic_trading.observed_charge_limit_hours
-    );
+    const live = read(nowMs);
+    if (!live) history = { samples: [] };
     // Unlike the power estimate the SOC latch is available during warm-up, and with no fresh telemetry.
-    return { ...observedChargeForPlan(history, read(nowMs), hours), buySocLimitHit: inputs.buySocLimitHit() };
+    return { ...observedChargeForPlan(history, live, hours()), buySocLimitHit: inputs.buySocLimitHit() };
   };
 }

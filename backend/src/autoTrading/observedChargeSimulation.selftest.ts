@@ -113,10 +113,15 @@ check(
     gridChargeWatts(slot, 1500) === 1500 &&
     gridChargeWatts({ ...slot, gridChargeLimitW: 14500 }, 15000) === 15000
 );
+const recovering = buildSlots({
+  ...input,
+  observedChargeLimit: { watts: 13000, limitedRequestW: 15000, untilMs: fixed.endMs },
+});
 check(
-  "one watt either side of the dead band cannot change the model by kilowatts",
-  gridChargeWatts({ ...slot, gridChargeLimitW: 12749 }, 15000) > 14990 &&
-    gridChargeWatts({ ...slot, gridChargeLimitW: 12751 }, 15000) === 15000
+  "hysteresis applies only to the configured setpoint before expiry",
+  gridChargeWatts(recovering[0], 15000) === 13000 &&
+    gridChargeWatts(recovering[0], 14500) === 14500 &&
+    gridChargeWatts(recovering[1], 15000) === 15000
 );
 const zero = simulate(input, [{ ...slot, gridChargeLimitW: 0 }], [0], [15000], valuation);
 check(

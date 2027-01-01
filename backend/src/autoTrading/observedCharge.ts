@@ -18,25 +18,31 @@ export type ChargeSample = {
   tapering?: boolean;
 };
 
+export type ChargeHistory = {
+  samples: ChargeSample[];
+  medianWatts?: number;
+  /** While the configured buy power is limited, only that request uses the wider release threshold. */
+  limitedRequestW?: number;
+};
+
 /** A stalled poll must invalidate the estimate even between timer ticks. The live reading only
  * checks freshness here, so a plan run cannot add weight to a transient change in power. */
 export function observedChargeForPlan(
-  history: ChargeSample[],
+  history: ChargeHistory,
   live: ChargeSample | undefined,
   hours: number
 ): ReturnType<ObservedCharge> {
   if (!live) return {};
-  const recent = history.filter(sample => sample.atMs >= live.atMs - WINDOW_MS);
+  const recent = history.samples.filter(sample => sample.atMs >= live.atMs - WINDOW_MS);
   const last = recent.at(-1);
   if (!last || live.atMs < last.atMs || live.atMs - last.atMs > 2 * SAMPLE_INTERVAL_MS || !enoughHistory(recent)) {
     return {};
   }
   const result: ReturnType<ObservedCharge> = {};
-  if (hours > 0) {
-    const watts = recent.map(sample => sample.watts).sort((lower, higher) => lower - higher);
-    const middle = Math.floor(watts.length / 2);
+  if (hours > 0 && history.medianWatts !== undefined) {
     result.observedChargeLimit = {
-      watts: watts.length % 2 ? watts[middle] : (watts[middle - 1] + watts[middle]) / 2,
+      watts: history.medianWatts,
+      limitedRequestW: history.limitedRequestW,
       untilMs: live.atMs + hours * 3_600_000,
     };
   }
@@ -52,11 +58,31 @@ export function observedChargeForPlan(
 }
 
 /** Never bridge a telemetry outage, a suspended timer or a backwards clock step. */
-export function recordChargeSample(history: ChargeSample[], sample: ChargeSample | undefined): ChargeSample[] {
-  if (!sample) return [];
-  const last = history.at(-1);
-  if (!last || sample.atMs <= last.atMs || sample.atMs - last.atMs > 2 * SAMPLE_INTERVAL_MS) return [sample];
-  return [...history.filter(previous => previous.atMs >= sample.atMs - WINDOW_MS), sample];
+export function recordChargeSample(
+  history: ChargeHistory,
+  sample: ChargeSample | undefined,
+  maxBuyWatts: number
+): ChargeHistory {
+  if (!sample) return { samples: [] };
+  const last = history.samples.at(-1);
+  if (!last || sample.atMs <= last.atMs || sample.atMs - last.atMs > 2 * SAMPLE_INTERVAL_MS)
+    return { samples: [sample] };
+  const samples = [...history.samples.filter(previous => previous.atMs >= sample.atMs - WINDOW_MS), sample];
+  if (!enoughHistory(samples)) return { samples };
+  const watts = samples.map(reading => reading.watts).sort((lower, higher) => lower - higher);
+  const middle = Math.floor(watts.length / 2);
+  const medianWatts = watts.length % 2 ? watts[middle] : (watts[middle - 1] + watts[middle]) / 2;
+  const limitedRequestW = chargeLimitApplies(medianWatts, maxBuyWatts, history.limitedRequestW)
+    ? maxBuyWatts
+    : undefined;
+  return { samples, medianWatts, limitedRequestW };
+}
+
+/** Once a median falls below 85%, keep using measured power until it reaches 90%. The 750 W gap
+ * on a 15 kW request absorbs ordinary phase-load noise while still responding to an unplugged car. */
+export function chargeLimitApplies(watts: number, requestedWatts: number, limitedRequestW: number | undefined) {
+  const threshold = limitedRequestW === requestedWatts ? 0.9 : 0.85;
+  return watts < threshold * requestedWatts;
 }
 
 /** The loop's phase limit is meaningful even before a window starts, unlike measured battery power.

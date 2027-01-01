@@ -24,6 +24,11 @@ export function resolveRunningBuy(input: PlannerInput): PlannerInput {
     quarter.startMs + SLOT_MS - input.nowMs <= PROTECT_END_MS ||
     input.runningBuyStepDownStarted ||
     input.runningBuyObservationPending ||
+    // At a saturated phase the inverter can still carry the house from the grid.
+    // Don't hand that load to the battery because we project no energy into the pack.
+    (input.observedChargeLimit &&
+      input.observedChargeLimit.untilMs > input.nowMs &&
+      input.observedChargeLimit.watts <= 0) ||
     runningBuy.watts !== input.knobs.max_buy_power_watts ||
     isHoldWindow(runningBuy.watts, input.knobs.hold_enabled) ||
     // Missing quarters are not evidence that the charge stopped paying. A contiguous
@@ -133,7 +138,7 @@ export function runningBuyNotes(input: PlannerInput, buys: PlanResult["buys"], n
   const { runningBuy, observedChargeLimit } = input;
   if (observedChargeLimit && observedChargeLimit.untilMs > input.nowMs) {
     notes.push(
-      `Observed grid charge limit ${Math.round(observedChargeLimit.watts)} W for quarters starting before ${new Date(observedChargeLimit.untilMs).toISOString()} (used below 85% of requested power)`
+      `Observed grid charge limit ${Math.round(observedChargeLimit.watts)} W for quarters starting before ${new Date(observedChargeLimit.untilMs).toISOString()} (used below 85% of requested power, retained until 90% for planner buys)`
     );
   }
   if (input.buyTapering) notes.push("Battery is tapering — no extension of the running buy");

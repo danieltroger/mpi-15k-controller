@@ -94,7 +94,8 @@ export function reconcileOwnership(ctx: ScheduleOwnershipContext, cfg: Config, n
     boundedTradingKnob(
       "running_buy_replan_interval_minutes",
       cfg.automatic_trading.running_buy_replan_interval_minutes
-    ) > 0
+    ) > 0,
+    userBuyEntries
   );
 }
 

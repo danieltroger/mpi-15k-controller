@@ -71,7 +71,8 @@ export function reconcileCommittedBuy(
   nowMs: number,
   holdEnabled: boolean,
   chargeEdited: boolean,
-  enabled: boolean
+  enabled: boolean,
+  userBuys: AutoTraderState["owned_entries"]["buying"]
 ) {
   if (state.committed_buy === null || (!enabled && !state.committed_buy)) return;
   if (chargeEdited || vetoCoversCharge(state, holdEnabled)) {
@@ -105,10 +106,52 @@ export function reconcileCommittedBuy(
     if (watts > 0 && !isHoldWindow(watts, holdEnabled)) lastEndMs = Math.max(lastEndMs, Date.parse(entry.end_time));
   }
   if (!(lastEndMs > nowMs && lastEndMs <= validUntilMs)) return;
+  // Legacy projections mix manual and automatic charging. A user who shortened a manual
+  // charge must not get those kWh bought back under the planner's lower margin.
+  const generated = Date.parse(lastPlan.generated_at);
+  if (mixedChargeProjection(owned, userBuys, holdEnabled, generated, lastEndMs, lastPlan.projection.plannedBuyKwh)) {
+    state.committed_buy = null;
+    return;
+  }
   const targetSocPercent = lastPlan.soc_series.find(point => point.startMs + SLOT_MS === lastEndMs)?.socPercent;
   if (targetSocPercent !== undefined && validTarget(targetSocPercent)) {
     state.committed_buy = { targetSocPercent, validUntilMs };
   }
+}
+
+type Buys = AutoTraderState["owned_entries"]["buying"];
+
+function mixedChargeProjection(
+  owned: Buys,
+  manual: Buys,
+  holds: boolean,
+  generated: number,
+  lastEnd: number,
+  plannedKwh: number
+) {
+  const automatic = Object.entries(owned).filter(([, entry]) => !isHoldWindow(entry.charging_power, holds));
+  for (const [key, entry] of Object.entries(manual)) {
+    if (isHoldWindow(entry.charging_power, holds)) continue;
+    const start = Math.max(Date.parse(key), generated);
+    const end = Math.min(Date.parse(entry.end_time), lastEnd);
+    // A lower or equal overlapping setpoint adds no energy where an owned buy already runs.
+    if (
+      start < end &&
+      !automatic.some(
+        ([at, charge]) =>
+          Date.parse(at) <= start && Date.parse(charge.end_time) >= end && charge.charging_power >= entry.charging_power
+      )
+    )
+      return true;
+  }
+  // Even a completely removed user entry can leave a trace in the old projected total.
+  // Use an upper bound including the whole first quarter, allowing for 0.1 kWh rounding.
+  const firstSlot = Math.floor(generated / SLOT_MS) * SLOT_MS;
+  const upperWh = automatic.reduce((sum, [key, entry]) => {
+    const spanMs = Math.max(0, Date.parse(entry.end_time) - Math.max(Date.parse(key), firstSlot));
+    return sum + (entry.charging_power * spanMs) / 3_600_000;
+  }, 0);
+  return plannedKwh * 1000 > upperWh + 50;
 }
 
 /** Holds use the same schedule and veto kind, but deleting one doesn't cancel an unrelated charge. */

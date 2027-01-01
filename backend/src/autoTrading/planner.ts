@@ -32,7 +32,7 @@
  * a running charge can both be re-planned from the next quarter (runningHold.ts, runningBuy.ts).
  */
 
-import { simulate } from "./simulate.ts";
+import { reserveFloorWh, simulate } from "./simulate.ts";
 import { runningFeedAtNow, sellRampWattsPerMinute } from "./feedInRamp.ts";
 import { allocateSellsGreedily, bridgeSellValleys } from "./sellAllocation.ts";
 import { consolidateSellSlots } from "./sellConsolidation.ts";
@@ -306,6 +306,8 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
   endOfBuyingSocPercent?: number;
   /** Charge actually delivered in the priced quarters covered by the original plan. */
   boughtBeforeExpiryWh?: number;
+  /** Compare shortfalls during the original buy even when a later recovery improves the total. */
+  reserveBySlot?: { startMs: number; shortfallWh: number }[];
 } {
   const { runningHold, runningBuy, ...withoutRunning } = plannerInput;
   const input: PlannerInput = {
@@ -332,6 +334,10 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
       ? {
           totalValueSek: result.revenueSek,
           endOfBuyingSocPercent: endOfBuyingSocPercent(input, slots, result) ?? input.socPercent,
+          reserveBySlot: slots.map((slot, index) => ({
+            startMs: slot.startMs,
+            shortfallWh: Math.max(0, reserveFloorWh(input, slot) - result.socAfterSlot[index]),
+          })),
           boughtBeforeExpiryWh: result.boughtWhPerSlot.reduce(
             (total, wh, index) => (slots[index].endMs <= (input.committedBuy?.validUntilMs ?? 0) ? total + wh : total),
             0
@@ -416,7 +422,10 @@ export function buildSlots(input: PlannerInput): Slot[] {
       ...(input.runningBuyReplanEnabled &&
       input.observedChargeLimit &&
       effectiveStart < input.observedChargeLimit.untilMs
-        ? { gridChargeLimitW: input.observedChargeLimit.watts }
+        ? {
+            gridChargeLimitW: input.observedChargeLimit.watts,
+            limitedRequestW: input.observedChargeLimit.limitedRequestW,
+          }
         : {}),
       feedInAtStartW: 0,
       runningWindowStartMs: undefined,

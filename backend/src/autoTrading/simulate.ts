@@ -9,6 +9,7 @@
  */
 
 import { rampedSlotExport, sellRampWattsPerMinute } from "./feedInRamp.ts";
+import { chargeLimitApplies } from "./observedCharge.ts";
 import { HOLD_CLASS_MAX_WATTS, isHoldWindow } from "./plannerKnobBounds.ts";
 import {
   extraImportWatts,
@@ -40,13 +41,6 @@ export function simulate(
   const knobs = input.knobs;
   const calibration = knobs.meter_calibration;
   const cap = input.capacityWh;
-  const floorPlannerWh = (knobs.planner_soc_floor_percent / 100) * cap + knobs.extra_reserve_kwh * 1000;
-  // While forecast PV covers the house, a forecast miss costs minutes of import instead of a
-  // stranded night — the reserve requirement drops accordingly (never above the normal floor).
-  const floorSunnyWh = Math.min(
-    (knobs.planner_soc_floor_sunny_percent / 100) * cap + knobs.extra_reserve_kwh * 1000,
-    floorPlannerWh
-  );
   const floorRuntimeWh = (knobs.runtime_soc_floor_percent / 100) * cap;
   const floorEmergencyWh = (knobs.emergency_soc_floor_percent / 100) * cap;
   // The runtime's SOC gate (scheduledBuyDecision.ts) stays latched across idle quarters and
@@ -129,7 +123,7 @@ export function simulate(
       revenueSek -= (holdImportWh / 1000) * (spot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
       // A sell right after a hold ramps from nothing: the baseline feed is off during buy windows
       reachedExportW = 0;
-      const holdFloorWh = slot.pvW > slot.houseW + parasiticW ? floorSunnyWh : floorPlannerWh;
+      const holdFloorWh = reserveFloorWh(input, slot);
       if (socWh < holdFloorWh) violationWh += holdFloorWh - socWh;
       if (socWh < minSocWh) {
         minSocWh = socWh;
@@ -267,7 +261,7 @@ export function simulate(
     revenueSek -=
       ((meterExtraImportW * slot.durationH) / 1000) * (spot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
 
-    const floorWh = slot.pvW > slot.houseW + parasiticW ? floorSunnyWh : floorPlannerWh;
+    const floorWh = reserveFloorWh(input, slot);
     if (socWh < floorWh) violationWh += floorWh - socWh;
     if (socWh < minSocWh) {
       minSocWh = socWh;
@@ -306,15 +300,22 @@ export function simulate(
   };
 }
 
+/** While forecast PV covers the house a forecast miss costs minutes of import instead of
+ * a stranded night. Both the simulator and the write guard use this lower reserve. */
+export function reserveFloorWh({ knobs, capacityWh, parasiticWatts }: PlannerInput, slot: Slot) {
+  const percent =
+    slot.pvW > slot.houseW + parasiticWatts
+      ? Math.min(knobs.planner_soc_floor_sunny_percent, knobs.planner_soc_floor_percent)
+      : knobs.planner_soc_floor_percent;
+  return (percent / 100) * capacityWh + knobs.extra_reserve_kwh * 1000;
+}
+
 /** Ordinary house loads leave ~14.5 kW of a 15 kW buy, where the full-power estimate already fits.
- * Blend over the last two percentage points below 85% so ±1 W noise cannot repeatedly move the
- * estimate by 2.25 kW and shift the end of a 15 kW window back and forth. */
+ * The sampler's hysteresis applies only to its own setpoint. A smaller user window keeps its own threshold. */
 export function gridChargeWatts(slot: Slot, requestedWatts: number): number {
   const limit = slot.gridChargeLimitW;
-  if (limit === undefined || !Number.isFinite(limit) || limit >= 0.85 * requestedWatts) return requestedWatts;
-  if (limit <= 0.83 * requestedWatts) return Math.max(0, limit);
-  const blend = (limit / requestedWatts - 0.83) / 0.02;
-  return limit + blend * (requestedWatts - limit);
+  if (limit === undefined || !Number.isFinite(limit)) return requestedWatts;
+  return chargeLimitApplies(limit, requestedWatts, slot.limitedRequestW) ? Math.max(0, limit) : requestedWatts;
 }
 
 /**

@@ -126,7 +126,7 @@ export type PlannerInput = {
   /** The charge loop already hit the stop threshold and is waiting for SOC to fall below the resume threshold. */
   buySocLimitHit?: boolean;
   /** Smoothed power the grid connection can spare for charging. */
-  observedChargeLimit?: { watts: number; untilMs: number };
+  observedChargeLimit?: { watts: number; untilMs: number; limitedRequestW?: number };
   /** A charging entry we own, kept through the current quarter when it is safe to re-plan. */
   runningBuy?: FixedWindow;
   /** While telemetry is stale or warming up, keep the full running window fixed. */
@@ -264,6 +264,8 @@ export type Slot = {
   fixedSellW: number;
   fixedBuyW: number;
   gridChargeLimitW?: number;
+  /** This requested power hit the 85% threshold and is waiting to recover to 90%. */
+  limitedRequestW?: number;
   /** No new charging allowed in this quarter immediately following a protected buy. */
   buyExtensionBlocked?: true;
   /**

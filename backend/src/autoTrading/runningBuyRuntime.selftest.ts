@@ -159,6 +159,18 @@ function testReserveWhenShortening() {
     !gate.apply && gate.reason.includes("reserve") && !!runningBuyWriteRisk(replacement),
     gate.reason
   );
+  // The same import schedule split between a user and the planner is equally important.
+  const manual = candidate([], gate.gainSek, [charge(cut.endMs, active.endMs, active.watts)], {
+    ...input,
+    fixedBuys: [cut],
+    committedBuy: undefined,
+  });
+  const afterManual = evaluateReplan(manual);
+  check(
+    "a replan during a manual charge cannot drop a later buy that protects reserve",
+    !afterManual.apply && afterManual.reason.includes("reserve"),
+    afterManual.reason
+  );
 }
 
 function testManualCharge() {

@@ -254,4 +254,27 @@ function testOwnership() {
   user.state.owned_entries.buying = {};
   reconcileOwnership(user, user.config(), NOW);
   check("an old user-only schedule never seeds a planner commitment", !user.state.committed_buy);
+  for (const removed of [false, true]) {
+    const mixed = trader();
+    const ownedKey = iso(END - SLOT_MS);
+    const schedule = { [ownedKey]: { ...ORIGINAL } };
+    mixed.state.owned_entries.buying = { ...schedule };
+    mixed.config().scheduled_power_buying.schedule = schedule;
+    if (!removed) schedule[KEY] = { ...ORIGINAL, end_time: iso(NOW + 5 * 60_000) };
+    reconcileOwnership(mixed, mixed.config(), NOW);
+    check(
+      `legacy projection cannot buy back a ${removed ? "removed" : "shortened"} manual charge before the last owned quarter`,
+      mixed.state.committed_buy === null && !!mixed.state.owned_entries.buying[ownedKey]
+    );
+  }
+  const overlap = trader();
+  overlap.config().scheduled_power_buying.schedule[iso(END - 60_000)] = {
+    ...ORIGINAL,
+    end_time: iso(END + 4 * SLOT_MS),
+  };
+  reconcileOwnership(overlap, overlap.config(), NOW);
+  check(
+    "a later fallback overlapping only an owned charge adds nothing to the original target",
+    overlap.state.committed_buy?.targetSocPercent === BUDGET.targetSocPercent
+  );
 }

@@ -1,6 +1,6 @@
 /** Fresh inverter and hall telemetry, smoothing and taper detection. No inverter or timers. */
 import {
-  type ChargeSample,
+  type ChargeHistory,
   observedChargeForPlan,
   readChargeSample,
   recordChargeSample,
@@ -78,20 +78,20 @@ check(
   staleHall?.watts === 14375 && staleHall.tapering === undefined
 );
 
-let history: ChargeSample[] = [];
+let history: ChargeHistory = { samples: [] };
 const ordinary = { watts: 14500, tapering: false };
 const car = { watts: 3400, tapering: false };
 for (let tick = 0; tick < 10; tick++) {
-  history = recordChargeSample(history, { ...ordinary, atMs: tick * SAMPLE_INTERVAL_MS });
+  history = recordChargeSample(history, { ...ordinary, atMs: tick * SAMPLE_INTERVAL_MS }, 15000);
 }
 check(
   "wait for five minutes of actual coverage",
-  !observedChargeForPlan(history, history.at(-1), 4).observedChargeLimit
+  !observedChargeForPlan(history, history.samples.at(-1), 4).observedChargeLimit
 );
 for (let tick = 10; tick <= 20; tick++) {
-  history = recordChargeSample(history, { ...ordinary, atMs: tick * SAMPLE_INTERVAL_MS });
+  history = recordChargeSample(history, { ...ordinary, atMs: tick * SAMPLE_INTERVAL_MS }, 15000);
 }
-const endOfWarmup = history.at(-1)!;
+const endOfWarmup = history.samples.at(-1)!;
 const observed = observedChargeForPlan(history, endOfWarmup, 4);
 check(
   "assume the limit for four hours from now",
@@ -106,12 +106,12 @@ const late = { ...ordinary, atMs: endOfWarmup.atMs + 65_000 };
 check(
   "a stalled timer invalidates the history even if telemetry just recovered",
   !observedChargeForPlan(history, late, 4).observedChargeLimit &&
-    recordChargeSample(history, late).length === 1 &&
-    recordChargeSample(history, undefined).length === 0
+    recordChargeSample(history, late, 15000).samples.length === 1 &&
+    recordChargeSample(history, undefined, 15000).samples.length === 0
 );
 for (let tick = 21; tick <= 31; tick++) {
-  history = recordChargeSample(history, { ...car, atMs: tick * SAMPLE_INTERVAL_MS });
-  const measured = observedChargeForPlan(history, history.at(-1), 4);
+  history = recordChargeSample(history, { ...car, atMs: tick * SAMPLE_INTERVAL_MS }, 15000);
+  const measured = observedChargeForPlan(history, history.samples.at(-1), 4);
   if (tick === 26)
     check("a three-minute spike leaves the median alone", measured.observedChargeLimit?.watts === ordinary.watts);
   if (tick === 31)
@@ -121,8 +121,8 @@ for (let tick = 21; tick <= 31; tick++) {
     );
 }
 for (let tick = 32; tick <= 42; tick++) {
-  history = recordChargeSample(history, { ...taper, atMs: tick * SAMPLE_INTERVAL_MS });
-  const measured = observedChargeForPlan(history, history.at(-1), 0);
+  history = recordChargeSample(history, { ...taper, atMs: tick * SAMPLE_INTERVAL_MS }, 15000);
+  const measured = observedChargeForPlan(history, history.samples.at(-1), 0);
   if (tick === 37) check("a short dip in current is not a sustained taper", !measured.buyTapering);
   if (tick === 42)
     check(
@@ -132,6 +132,34 @@ for (let tick = 32; tick <= 42; tick++) {
 }
 check(
   "a stale hall sample cannot keep the taper active",
-  !observedChargeForPlan(history, { ...staleHall!, atMs: history.at(-1)!.atMs }, 4).buyTapering
+  !observedChargeForPlan(history, { ...staleHall!, atMs: history.samples.at(-1)!.atMs }, 4).buyTapering
 );
+
+let thresholds: ChargeHistory = { samples: [] };
+let atMs = nowMs;
+for (const [watts, expectedRequest] of [
+  [12750, undefined], // at 85% initially
+  [12749, 15000],
+  [13000, 15000],
+  [13499, 15000],
+  [13500, undefined], // release exactly at 90%
+  [13000, undefined],
+  [3400, 15000],
+  [14500, undefined],
+] as const) {
+  for (let tick = 0; tick <= 10; tick++) {
+    atMs += SAMPLE_INTERVAL_MS;
+    thresholds = recordChargeSample(thresholds, { atMs, watts }, 15000);
+  }
+  const observation = observedChargeForPlan(thresholds, { atMs, watts }, 4).observedChargeLimit;
+  check(
+    `median at ${watts} W uses ${expectedRequest ? "measured" : "nominal"} charging power`,
+    observation?.watts === watts && observation.limitedRequestW === expectedRequest
+  );
+  if (expectedRequest) {
+    const lostGrid = recordChargeSample(thresholds, readChargeSample({ ...input, gridOffInForce: true }), 15000);
+    const stalled = recordChargeSample(thresholds, { atMs: atMs + 65_000, watts }, 15000);
+    check("off-grid and stale samples clear the limited state", !lostGrid.limitedRequestW && !stalled.limitedRequestW);
+  }
+}
 finishSelftest();
