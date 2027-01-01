@@ -156,7 +156,7 @@ function bestBuyBlock(
   };
   let continuing: SimResult | undefined;
   let best: { startIndex: number; length: number; result: SimResult; netGainSek: number } | undefined;
-  for (const startIndex of blockStartsByPromise(slots, shape)) {
+  for (const startIndex of blockStartsByPromise(slots, shape, lostSlots > 0)) {
     if (search.trialsLeft <= 0) break;
     const candidate = blockFromStart(search, resultSoFar, startIndex, shapeForStart(shape, startIndex));
     if (!candidate || candidate.netGainSek <= 0) continue;
@@ -314,23 +314,30 @@ function blockLengths(shape: BlockShape, runSlots: number): number[] {
 }
 
 /**
- * Block starts with room for a minimum-length block, most promising first: the cheapest mean spot over that
- * minimum length (the later start on a tie), so a budget that runs out has tried the cheap stretches
+ * Try the cheapest mean spot over the minimum length first. At reduced power, try the longer
+ * runs on a tie: the search budget can otherwise run out on the last few hours of a flat price
+ * before ever testing a start early enough to fill. The later start wins remaining ties.
  */
-function blockStartsByPromise(slots: Slot[], shape: BlockShape): number[] {
-  const starts: { startIndex: number; meanSpot: number }[] = [];
+function blockStartsByPromise(slots: Slot[], shape: BlockShape, limited: boolean): number[] {
+  const starts: { startIndex: number; meanSpot: number; runSlots: number }[] = [];
   for (let startIndex = 0; startIndex < slots.length; startIndex++) {
     if (startIndex === shape.continuation) {
-      if (shape.free[startIndex]) starts.push({ startIndex, meanSpot: -Infinity });
+      if (shape.free[startIndex]) starts.push({ startIndex, meanSpot: -Infinity, runSlots: 0 });
       continue;
     }
-    if (contiguousFreeSlots(slots, shape, startIndex) < shape.minimumSlots) continue;
+    const runSlots = contiguousFreeSlots(slots, shape, startIndex);
+    if (runSlots < shape.minimumSlots) continue;
     let spotSum = 0;
     for (let offset = 0; offset < shape.minimumSlots; offset++) spotSum += slots[startIndex + offset].spot!;
-    starts.push({ startIndex, meanSpot: spotSum / shape.minimumSlots });
+    starts.push({ startIndex, meanSpot: spotSum / shape.minimumSlots, runSlots });
   }
   return starts
-    .sort((cheaper, pricier) => cheaper.meanSpot - pricier.meanSpot || pricier.startIndex - cheaper.startIndex)
+    .sort(
+      (cheaper, pricier) =>
+        cheaper.meanSpot - pricier.meanSpot ||
+        (limited && pricier.runSlots - cheaper.runSlots) ||
+        pricier.startIndex - cheaper.startIndex
+    )
     .map(({ startIndex }) => startIndex);
 }
 

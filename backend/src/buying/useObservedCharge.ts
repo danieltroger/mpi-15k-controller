@@ -18,9 +18,11 @@ export function useObservedCharge(inputs: {
   gridOffInForce: Accessor<boolean>;
   maxBatteryChargingAmperage: Accessor<number | undefined>;
   chargingWindowWatts: Accessor<number>;
+  buySocLimitHit: Accessor<boolean>;
 }): ObservedCharge {
   const { mqttValues } = useFromMqttProvider();
   const { batteryCurrentAmps } = useBatteryValuesProvider();
+  const maxGridAmps = createMemo(() => inputs.config().scheduled_power_buying.max_grid_input_amperage);
   const enabled = createMemo(() => {
     const trading = inputs.config().automatic_trading;
     return (
@@ -40,6 +42,8 @@ export function useObservedCharge(inputs: {
   let history: ChargeSample[] = [];
   createEffect(() => {
     if (!enabled()) return;
+    // Samples taken under the old fuse limit cannot estimate headroom under the new one.
+    maxGridAmps();
     const sample = () => {
       history = recordChargeSample(history, read(Date.now()));
     };
@@ -56,6 +60,7 @@ export function useObservedCharge(inputs: {
       "observed_charge_limit_hours",
       inputs.config().automatic_trading.observed_charge_limit_hours
     );
-    return observedChargeForPlan(history, read(nowMs), hours);
+    // Unlike the power estimate the SOC latch is available during warm-up, and with no fresh telemetry.
+    return { ...observedChargeForPlan(history, read(nowMs), hours), buySocLimitHit: inputs.buySocLimitHit() };
   };
 }

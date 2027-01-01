@@ -1,10 +1,18 @@
 /** Running-charge clock, write protection and gain gate. Pure, with the real fixed-window projection. */
 import { default_config } from "../config/config.ts";
-import { projectWithFixedWindows } from "./planner.ts";
+import { generatePlan, projectWithFixedWindows } from "./planner.ts";
+import { EMPTY_STATE } from "./autoTraderState.ts";
 import type { PlannedWindow, PlannerInput } from "./planner.types.ts";
 import { withOwnedWindowsFixed } from "./plannerInputs.ts";
 import { baseKnobs, check, finishSelftest, HOUR_MS, mkPrices, testDayStartMs } from "./plannerSelftestFixtures.ts";
-import { evaluateReplan, msUntilRunningBuyCheck, shouldCheckRunningBuy } from "./runningBuyRuntime.ts";
+import {
+  evaluateReplan,
+  msUntilRunningBuyCheck,
+  planningCommitment,
+  recordCommitment,
+  runningBuyWriteRisk,
+  shouldCheckRunningBuy,
+} from "./runningBuyRuntime.ts";
 import { SLOT_MS } from "./slotDuration.ts";
 import type { AutoTraderState } from "./autoTraderState.types.ts";
 
@@ -19,6 +27,8 @@ const HOLD = charge(END, END + HOUR_MS, 100);
 
 testTimer();
 testGate();
+testManualCharge();
+testReserveWhenShortening();
 testWriteProtection();
 finishSelftest();
 
@@ -75,6 +85,11 @@ function testGate() {
   );
   check("an extension can win by less than one displayed cent", decision.apply && decision.gainSek < 0.01);
   check(
+    "adding quarters only after the budget expires needs the full gain",
+    !evaluateReplan(candidate([LONGER], 1, [CHARGE], { committedBuy: { targetSocPercent: 95, validUntilMs: END } }))
+      .apply
+  );
+  check(
     "no gain or a loss never qualifies for the reduced gate",
     !evaluateReplan(candidate([LONGER], 0)).apply && !evaluateReplan(candidate([LONGER], -0.01)).apply
   );
@@ -118,13 +133,79 @@ function testGate() {
   );
 }
 
+/** A quarter alone cannot support the house through the horizon. Without future energy
+ * credit, avoiding the rest of the charge looks like a saving even at flat prices. */
+function testReserveWhenShortening() {
+  const active = charge(START, testDayStartMs + 3 * HOUR_MS + 15 * MINUTE, 15000);
+  const cut = charge(START, testDayStartMs + HOUR_MS + SLOT_MS, 15000);
+  const replacement = candidate([cut], 0, [active], {
+    prices: mkPrices(13, () => 0.55),
+    socPercent: 22,
+    knobs: { ...baseKnobs, max_buy_power_watts: 15000, baseline_feed_watts: 0 },
+    committedBuy: { targetSocPercent: 50, validUntilMs: HORIZON },
+  });
+  const { input, owned, result } = replacement;
+  const original = projectWithFixedWindows(withOwnedWindowsFixed(input, owned));
+  const proposed = projectWithFixedWindows({ ...input, fixedBuys: result.buys, fixedSells: result.sells });
+  result.totalValueSek = proposed.totalValueSek!;
+  const gate = evaluateReplan(replacement);
+  check(
+    "fixture: stopping early saves money by spending the protected reserve",
+    original.violationWh === 0 && proposed.violationWh > 1000 && gate.gainSek > 2,
+    JSON.stringify({ original: original.violationWh, proposed: proposed.violationWh, gain: gate.gainSek })
+  );
+  check(
+    "a cheaper replan may not shorten a running charge at the expense of the reserve",
+    !gate.apply && gate.reason.includes("reserve") && !!runningBuyWriteRisk(replacement),
+    gate.reason
+  );
+}
+
+function testManualCharge() {
+  const manual = charge(START, END, 15000);
+  const { input } = candidate([], 0, [], {
+    fixedBuys: [manual],
+    houseLoadWattsAt: () => 0,
+    socPercent: 50,
+    committedBuy: undefined,
+    observedChargeLimit: undefined,
+    knobs: { ...baseKnobs, baseline_feed_watts: 0, max_sell_power_watts: 0 },
+  });
+  const state = structuredClone(EMPTY_STATE);
+  const result = generatePlan(input);
+  recordCommitment(state, input, result, false);
+  const shortened = { ...input, fixedBuys: [{ ...manual, endMs: testDayStartMs + HOUR_MS + SLOT_MS }] };
+  check(
+    "a manual charge cannot create an allowance that restores a later user cut",
+    result.buys.length === 0 &&
+      result.endOfBuyingSocPercent! > input.socPercent &&
+      state.committed_buy === null &&
+      !planningCommitment(state, shortened, true)
+  );
+  state.committed_buy = { targetSocPercent: 95, validUntilMs: HORIZON };
+  check(
+    "a user charge alone cannot keep an earlier charge allowance alive",
+    !planningCommitment(state, shortened, true)
+  );
+}
+
 function testWriteProtection() {
+  const hold = candidate([charge(testDayStartMs + HOUR_MS, END, 100)], 10, []);
+  check(
+    "a newly planned hold can't cancel an in-progress release at write time",
+    evaluateReplan(hold).apply && !evaluateReplan({ ...hold, buyStepDownStarted: true }).apply
+  );
   check(
     "a running buy cannot be re-keyed or have its power changed",
     !evaluateReplan(candidate([charge(START + SLOT_MS, END)], 10)).apply &&
       !evaluateReplan(candidate([charge(START, END, 5000)], 10)).apply
   );
   const near = charge(START, NOW + 5 * MINUTE);
+  const adjacent = candidate([charge(near.endMs, END)], 10, [], { fixedBuys: [near] });
+  check(
+    "a follow-on charge is refused if the manual window entered its last two minutes during planning",
+    evaluateReplan(adjacent).apply && !evaluateReplan({ ...adjacent, nowMs: near.endMs - MINUTE }).apply
+  );
   const aboutToEnd = candidate([LONGER], 10, [near]);
   check(
     "a late write cannot extend the running window in its last two minutes",

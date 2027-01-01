@@ -14,6 +14,8 @@ import { committedBuyForPlan, PROTECT_END_MS } from "./runningBuy.ts";
 import { SLOT_MS } from "./slotDuration.ts";
 
 type OwnedEntries = AutoTraderState["owned_entries"];
+type Projection = ReturnType<typeof projectWithFixedWindows>;
+type Comparison = { existing: Projection; proposed: Projection };
 
 type Replan = {
   /** Before replanAroundRunningWindows: fixed windows are the user's alone. */
@@ -42,11 +44,15 @@ export function evaluateReplan(replan: Replan & { gainGateSek: number }) {
       ? Math.max(0, ((commitment.targetSocPercent - existing.endOfBuyingSocPercent) * input.capacityWh) / 100_000)
       : 0;
   const values = { gainSek, missingKwh };
-  const unsafe = runningBuyWriteRisk(replan);
+  const comparison = input.runningBuyReplanEnabled ? { existing, proposed: projectReplacement(replan) } : undefined;
+  const unsafe = runningBuyWriteRisk(replan, comparison);
   if (unsafe) return { ...values, apply: false, reason: unsafe };
+  // A new block past the original horizon or one limited to zero cannot replace any missing energy.
+  const recoversEnergy =
+    comparison && (comparison.proposed.boughtBeforeExpiryWh ?? 0) > (existing.boughtBeforeExpiryWh ?? 0);
   const needsPositiveGain =
     input.runningBuyReplanEnabled &&
-    (gainGateSek <= 0 || (missingKwh >= MISSING_KWH_FOR_LOWER_GATE && onlyAddsCharging(replan)));
+    (gainGateSek <= 0 || (recoversEnergy && missingKwh >= MISSING_KWH_FOR_LOWER_GATE && onlyAddsCharging(replan)));
   const apply = needsPositiveGain ? gainSek > 0 : gainSek >= gainGateSek;
   const threshold = needsPositiveGain ? "a positive gain" : `at least ${gainGateSek} SEK`;
   return { ...values, apply, reason: `replacement would gain ${gainSek.toFixed(2)} SEK (needs ${threshold})` };
@@ -56,17 +62,33 @@ export function evaluateReplan(replan: Replan & { gainGateSek: number }) {
  * The planner protected the original key, requested power, and current quarter. Enforce those
  * invariants at the write too, even on a manual, daily or reserve plan with no revenue gate.
  */
-export function runningBuyWriteRisk(replan: Replan): string | undefined {
+export function runningBuyWriteRisk(replan: Replan, comparison?: Comparison): string | undefined {
   const { input, nowMs, buyStepDownStarted } = replan;
   if (!input.runningBuyReplanEnabled) return;
   if (Math.floor(nowMs / SLOT_MS) !== Math.floor(input.nowMs / SLOT_MS))
     return "the price quarter changed while planning";
   const next = replacementBuys(replan);
   const steppingDown = buyStepDownStarted || input.runningBuyStepDownStarted;
+  // A separate schedule key can also extend a charge. Recheck the time here because
+  // planning may have started before the two-minute cutoff.
+  for (const fixed of input.fixedBuys) {
+    if (fixed.startMs > nowMs || fixed.endMs <= input.nowMs || !charging(fixed.watts, input.knobs.hold_enabled))
+      continue;
+    if (!steppingDown && fixed.endMs - nowMs > PROTECT_END_MS) continue;
+    const alreadyScheduled = replan.owned.buying[new Date(fixed.endMs).toISOString()];
+    if (
+      replan.result.buys.some(
+        window => !window.hold && window.startMs === fixed.endMs && alreadyScheduled?.charging_power !== window.watts
+      )
+    )
+      return "a manual charge is about to end";
+  }
+  let hasRunningCharge = false;
   for (const [key, entry] of Object.entries(replan.owned.buying)) {
     const oldEnd = Date.parse(entry.end_time);
     if (Date.parse(key) > nowMs || oldEnd <= input.nowMs || !charging(entry.charging_power, input.knobs.hold_enabled))
       continue;
+    hasRunningCharge = true;
     const proposed = next[key];
     if (!proposed || proposed.charging_power !== entry.charging_power)
       return "a running charge would lose its start key or power";
@@ -77,13 +99,38 @@ export function runningBuyWriteRisk(replan: Replan): string | undefined {
     if (Math.min(oldEnd, newEnd) - nowMs <= PROTECT_END_MS) return "a buy end is within two minutes";
     if (newEnd > oldEnd && input.buyTapering) return "the battery is tapering";
   }
-  if (
-    steppingDown &&
-    replan.result.buys.some(
-      window => !window.hold && window.startMs <= nowMs && !replan.owned.buying[new Date(window.startMs).toISOString()]
-    )
-  )
-    return "the inverter is stepping down";
+  if (hasRunningCharge && worsensReserve(replan, comparison)) {
+    return "changing the schedule during a charge would worsen the projected reserve shortfall";
+  }
+  if (steppingDown) {
+    for (const window of replan.result.buys) {
+      if (window.startMs > nowMs || window.endMs <= nowMs) continue;
+      const current = replan.owned.buying[new Date(window.startMs).toISOString()];
+      if (!current || Date.parse(current.end_time) <= nowMs || current.charging_power !== window.watts) {
+        return "the inverter is stepping down";
+      }
+    }
+  }
+}
+
+/**
+ * Allocation fixes only the current quarter, so even its no-trade baseline may already
+ * breach the reserve. Check cuts and later sells against the full schedule being replaced.
+ * The ordinary reserve guard only intervenes on sells. Use the planner's 1 Wh·slot tolerance.
+ */
+function worsensReserve(replan: Replan, comparison?: Comparison) {
+  const previous = comparison?.existing ?? projectWithFixedWindows(withOwnedWindowsFixed(replan.input, replan.owned));
+  const proposed = comparison?.proposed ?? projectReplacement(replan);
+  return proposed.violationWh > previous.violationWh + 1;
+}
+
+function projectReplacement({ input, result, keepOwned }: Replan) {
+  const kept = withOwnedWindowsFixed(input, keepOwned);
+  return projectWithFixedWindows({
+    ...kept,
+    fixedBuys: [...kept.fixedBuys, ...result.buys],
+    fixedSells: [...kept.fixedSells, ...result.sells],
+  });
 }
 
 /** A move, a power change or a buy replaced by a hold loses the discount even if another buy grew. */
@@ -128,10 +175,10 @@ function charging(watts: number, holdEnabled: boolean) {
 }
 
 /** User charges count too: the planner can add its own block after a fixed one. */
-export function hasScheduledCharge(cfg: Config, nowMs: number, includeFuture = false) {
+export function hasScheduledCharge(cfg: Config, nowMs: number) {
   return Object.entries(cfg.scheduled_power_buying.schedule).some(
     ([key, entry]) =>
-      (includeFuture || Date.parse(key) <= nowMs) &&
+      Date.parse(key) <= nowMs &&
       Date.parse(entry.end_time) > nowMs &&
       charging(Number(entry.charging_power), cfg.automatic_trading.hold_enabled === true)
   );
@@ -162,16 +209,22 @@ export function shouldCheckRunningBuy(cfg: Config, nowMs: number, planInFlight: 
  * newly reduced forecast, and only while a charge remains. Otherwise ordinary discharge after a
  * successful buy would keep qualifying for top-ups all the way to the end of the price horizon.
  */
-export function planningCommitment(state: AutoTraderState, cfg: Config, input: PlannerInput, replan: boolean) {
+export function planningCommitment(state: AutoTraderState, input: PlannerInput, replan: boolean) {
   const target = state.committed_buy;
   if (
     replan &&
     input.runningBuyReplanEnabled &&
     target &&
     target.validUntilMs > input.nowMs &&
-    hasScheduledCharge(cfg, input.nowMs, true)
+    remainingOwnedCharge(state, input)
   )
     return target;
+}
+
+function remainingOwnedCharge(state: AutoTraderState, input: PlannerInput) {
+  return Object.values(state.owned_entries.buying).some(
+    entry => Date.parse(entry.end_time) > input.nowMs && charging(entry.charging_power, input.knobs.hold_enabled)
+  );
 }
 
 export function recordCommitment(state: AutoTraderState, input: PlannerInput, result: PlanResult, replan: boolean) {
@@ -182,7 +235,14 @@ export function recordCommitment(state: AutoTraderState, input: PlannerInput, re
   }
   // A re-plan just after an edit or a veto must not seed from the user's replacement window.
   if (replan && state.committed_buy === null) return;
-  state.committed_buy = vetoCoversCharge(state, input.knobs.hold_enabled)
-    ? null
-    : input.committedBuy ?? committedBuyForPlan(input, result) ?? null;
+  if (!remainingOwnedCharge(state, input) || vetoCoversCharge(state, input.knobs.hold_enabled)) {
+    state.committed_buy = null;
+    return;
+  }
+  // A fixed user charge contributes to the projected SOC. Never turn it into a new allowance
+  // that would buy back a manual window the user subsequently shortens or removes.
+  const includesUserCharge = input.fixedBuys.some(
+    window => window.endMs > input.nowMs && charging(window.watts, input.knobs.hold_enabled)
+  );
+  state.committed_buy = input.committedBuy ?? (includesUserCharge ? null : committedBuyForPlan(input, result) ?? null);
 }

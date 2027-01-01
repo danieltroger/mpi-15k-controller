@@ -2,7 +2,9 @@ import type { InverterValuesStore } from "../inverterComms/useInverterValues.ts"
 import type { MqttValue } from "../sharedTypes.ts";
 import type { PlannerInput } from "./planner.types.ts";
 
-export type ObservedCharge = (nowMs: number) => Pick<PlannerInput, "observedChargeLimit" | "buyTapering">;
+export type ObservedCharge = (
+  nowMs: number
+) => Pick<PlannerInput, "observedChargeLimit" | "buyTapering" | "buySocLimitHit">;
 
 /** At this cadence a median ignores a three-minute load spike and reacts to a car in about five minutes. */
 export const SAMPLE_INTERVAL_MS = 30_000;

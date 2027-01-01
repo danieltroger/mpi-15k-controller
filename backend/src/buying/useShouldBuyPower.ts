@@ -110,6 +110,7 @@ export function useShouldBuyPower({
     holdWindowInForce,
     maxBatteryChargingAmperage,
     chargingWindowWatts: () => scheduledBuy()?.chargingWatts ?? 0,
+    buySocLimitHit: () => scheduledBuy()?.hitSocLimit ?? hitSOCLimit,
   };
 }
 

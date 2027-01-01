@@ -40,7 +40,13 @@ import { allocateWritableArbitrage, preBuyAtCheapHours } from "./buyAllocation.t
 import { allocateHolds, holdNote, holdWattsBySlot } from "./holdAllocation.ts";
 import { plannedHoldSlots } from "./holdSlots.ts";
 import { resolveRunningHold, runningHoldNote } from "./runningHold.ts";
-import { endOfBuyingSocPercent, protectChargeEnd, resolveRunningBuy, runningBuyNotes } from "./runningBuy.ts";
+import {
+  chargingFeasible,
+  endOfBuyingSocPercent,
+  protectChargeEnd,
+  resolveRunningBuy,
+  runningBuyNotes,
+} from "./runningBuy.ts";
 import { mergeAcceptedSlots, toPlanned, type PackagingContext } from "./planWindows.ts";
 import { terminalValuationFor, type TerminalValuationResult } from "./terminalValue.ts";
 import { marginalEndEnergySekPerKwh, solarRefillFor } from "./terminalValueSolar.ts";
@@ -86,7 +92,8 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
   const buyW = new Array(slots.length).fill(0);
 
   const base = simulate(input, slots, sellW, buyW, valuation);
-  const feasibleVsBase = (result: SimResult) => result.violationWh <= base.violationWh + 1;
+  const feasibleVsBase = (result: SimResult) =>
+    result.violationWh <= base.violationWh + 1 && chargingFeasible(input, slots, buyW, result);
 
   // ---- Sell allocation (sellAllocation.ts, sellConsolidation.ts), then pre-buying against unavoidable
   // imports and, with a terminal value, stocking up (buyAllocation.ts) ----
@@ -297,6 +304,8 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
   endEnergyValueSek: number;
   totalValueSek?: number;
   endOfBuyingSocPercent?: number;
+  /** Charge actually delivered in the priced quarters covered by the original plan. */
+  boughtBeforeExpiryWh?: number;
 } {
   const { runningHold, runningBuy, ...withoutRunning } = plannerInput;
   const input: PlannerInput = {
@@ -323,6 +332,10 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
       ? {
           totalValueSek: result.revenueSek,
           endOfBuyingSocPercent: endOfBuyingSocPercent(input, slots, result) ?? input.socPercent,
+          boughtBeforeExpiryWh: result.boughtWhPerSlot.reduce(
+            (total, wh, index) => (slots[index].endMs <= (input.committedBuy?.validUntilMs ?? 0) ? total + wh : total),
+            0
+          ),
         }
       : {}),
   };

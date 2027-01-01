@@ -85,6 +85,21 @@ function run() {
 
   const taper = decide({ ...inputAt(at(4, 10), 90, 3200), buyTapering: true }, original);
   check("a taper does not earn an extension", !taper.apply || taper.end <= INITIAL_END, taper.detail);
+  const stopped = inputAt(at(4, 10), 40, 3400);
+  const atCutoff = decide(
+    {
+      ...stopped,
+      knobs: { ...stopped.knobs, only_buy_below_soc: 40, start_buying_again_below_soc: 15 },
+    },
+    original
+  );
+  check(
+    "at the runtime's 40% stop the planned charge cannot claim another morning of energy",
+    atCutoff.end <= INITIAL_END &&
+      atCutoff.expectedKwh === 0 &&
+      atCutoff.charges.every(window => window.endMs <= INITIAL_END || window.startMs >= at(9, 0)),
+    atCutoff.detail
+  );
   const onTime = decide(inputAt(at(3, 40), 74, 15000), original);
   check("a paid-for final stretch survives after the shortfall is covered", onTime.end >= INITIAL_END, onTime.detail);
 
@@ -105,6 +120,12 @@ function run() {
     "normal power with noise does not flap or end the original buy early",
     normal.gaps === 0 && normal.edits <= 1 && normal.end >= INITIAL_END && normal.end <= at(4, 45),
     normal.detail
+  );
+  const jitter = driveUntil(at(0, 0), true);
+  check(
+    "alternating 12,749 and 12,751 W does not repeatedly stretch and shrink the running window",
+    jitter.gaps === 0 && jitter.shortened === 0 && jitter.edits <= 3 && jitter.soc >= 88,
+    jitter.detail
   );
   finishSelftest();
 }
@@ -130,6 +151,8 @@ function inputAt(nowMs: number, socPercent: number, limitW: number): PlannerInpu
     knobs: {
       ...baseKnobs,
       max_buy_power_watts: SETPOINT_W,
+      only_buy_below_soc: 200,
+      start_buying_again_below_soc: 191,
       planner_soc_floor_percent: 10,
       planner_soc_floor_sunny_percent: 7,
       runtime_soc_floor_percent: 5,
@@ -189,19 +212,23 @@ function decide(input: PlannerInput, owned: Owned) {
 }
 
 /** Advance the battery by the energy the load really leaves, with the charge limit lagging the unplug by five minutes. */
-function driveUntil(unplugAt: number) {
+function driveUntil(unplugAt: number, thresholdJitter = false) {
   const random = seededRandom(17);
   let owned = initialSchedule();
   let end = INITIAL_END;
   let soc = 7.7;
   let gaps = 0;
+  let shortened = 0;
   const edits: string[] = [];
   for (let minute = BUY_START; minute < at(9, 0) && minute < end; minute += 60000) {
     const limited = minute < unplugAt;
-    const watts = limited ? 3400 : SETPOINT_W;
+    const watts = thresholdJitter ? 12750 : limited ? 3400 : SETPOINT_W;
     if ((minute - MIDNIGHT) % SLOT_MS === 10 * 60000 && minute >= at(1, 10)) {
-      const observed = (minute < unplugAt + 5 * 60000 ? 3400 : 14600) + (random() - 0.5) * 250;
+      const observed = thresholdJitter
+        ? 12750 + (Math.floor((minute - MIDNIGHT) / SLOT_MS) % 2 ? 1 : -1)
+        : (minute < unplugAt + 5 * 60000 ? 3400 : 14600) + (random() - 0.5) * 250;
       const proposal = decide(inputAt(minute, soc, observed), owned);
+      if (proposal.end < end) shortened++;
       if (proposal.end !== end) edits.push(clock(minute) + "->" + clock(proposal.end));
       owned = proposal.schedule;
       end = proposal.end;
@@ -214,7 +241,14 @@ function driveUntil(unplugAt: number) {
     }
     soc = Math.min(100, soc + ((watts * 0.95) / 60 / CAPACITY_WH) * 100);
   }
-  return { soc, end, gaps, edits: edits.length, detail: JSON.stringify({ soc, end: clock(end), gaps, edits }) };
+  return {
+    soc,
+    end,
+    gaps,
+    shortened,
+    edits: edits.length,
+    detail: JSON.stringify({ soc, end: clock(end), gaps, edits }),
+  };
 }
 
 function at(hour: number, minute: number) {

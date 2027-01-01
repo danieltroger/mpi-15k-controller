@@ -29,6 +29,18 @@ run();
 
 function run() {
   const normal = night();
+  const cheapHold = {
+    ...normal,
+    houseLoadWattsAt: () => 1200,
+    committedBuy: undefined,
+    prices: mkPrices(12, hour => (hour < 2 ? 0.4 : 1.55)),
+    knobs: { ...normal.knobs, hold_enabled: true, hold_margin_sek_per_kwh: 0.1 },
+  };
+  check(
+    "an immediate hold must wait for the inverter to finish stepping down",
+    generatePlan(cheapHold).buys.some(window => window.hold && window.startMs <= NOW) &&
+      generatePlan({ ...cheapHold, runningBuyStepDownStarted: true }).buys.every(window => window.startMs > NOW)
+  );
   const existingEnd = QUARTER_END + 3 * SLOT_MS;
   const original = activeUntil(existingEnd);
   const paid = replanAroundRunningWindows(normal, original);
@@ -98,6 +110,20 @@ function run() {
         note => note.includes("lengthened") && note.includes(new Date(existingEnd).toISOString())
       )
   );
+  // The stock pass buys just one block. Unlike committed quarters it cannot chain
+  // searches to hide a block length still capped at the nominal 15 kW fill time.
+  const slowStock = generatePlan({
+    ...slow,
+    committedBuy: undefined,
+    prices: mkPrices(12, hour => (hour < 10 ? -0.5 : 1.55)),
+  });
+  check(
+    "one stock block can fill at 3.4 kW for longer than the 15 kW maximum",
+    slowStock.buys.length === 1 &&
+      slowStock.buys[0].reason.includes("stocking up") &&
+      slowStock.buys[0].expectedKwh > 28,
+    JSON.stringify(slowStock.buys)
+  );
 
   for (const [label, change] of [
     ["the last two minutes", { nowMs: QUARTER_END - 2 * 60_000 }],
@@ -133,6 +159,92 @@ function run() {
     );
     check(`${label}: no charge extension`, protectedPlan.result.buys[0]?.endMs === QUARTER_END);
   }
+  const taper = {
+    ...night(3, 3400),
+    socPercent: 90,
+    buyTapering: true,
+    committedBuy: { targetSocPercent: 100, validUntilMs: HORIZON },
+    prices: mkPrices(12, hour => (hour < 2 ? 0.3 : 1.55)),
+  };
+  const unguarded = replanAroundRunningWindows({ ...taper, buyTapering: false }, ending);
+  const guarded = replanAroundRunningWindows(taper, ending);
+  check(
+    "taper: a new key after a pause cannot bypass the protected end without discharge",
+    unguarded.result.buys.some(window => window.endMs > QUARTER_END) &&
+      guarded.result.buys.length === 1 &&
+      guarded.result.buys[0].endMs === QUARTER_END
+  );
+  const userCharge = { startMs: START, endMs: QUARTER_END, watts: SETPOINT };
+  const manual = {
+    ...normal,
+    fixedBuys: [userCharge],
+    committedBuy: undefined,
+    prices: mkPrices(12, hour => (hour < 2 ? 0.1 : 1.55)),
+  };
+  const early = generatePlan(manual);
+  const late = generatePlan({ ...manual, nowMs: QUARTER_END - 1000 });
+  check(
+    "a follow-on charge after a user window must be scheduled before the cutoff",
+    early.buys.some(window => window.startMs === QUARTER_END && !window.hold) &&
+      late.buys.every(window => window.startMs !== QUARTER_END || window.hold)
+  );
+  const afterUser = generatePlan({ ...taper, fixedBuys: [userCharge] });
+  check("a taper on a user's charge blocks a second key as well", afterUser.buys.length === 0);
+  const greedy = {
+    ...taper,
+    expectedSpot: undefined,
+    fixedBuys: [{ ...userCharge, endMs: QUARTER_END + SLOT_MS }],
+    prices: mkPrices(2, () => -2.5),
+  };
+  check(
+    "taper also blocks the greedy pass without a terminal value",
+    generatePlan({ ...greedy, buyTapering: false }).buys.length > 0 && !generatePlan(greedy).buys.length
+  );
+  const stock = { ...taper, committedBuy: undefined, prices: mkPrices(12, hour => (hour < 2 ? -0.5 : 1.55)) };
+  const arbitrage = {
+    ...taper,
+    expectedSpot: undefined,
+    committedBuy: undefined,
+    prices: mkPrices(4, hour => (hour === 3.75 ? 7 : 0.3)),
+    knobs: {
+      ...taper.knobs,
+      allow_arbitrage_buying: true,
+      planner_soc_floor_percent: 90,
+      planner_soc_floor_sunny_percent: 90,
+    },
+  };
+  for (const [label, candidate] of [
+    ["stock", stock],
+    ["arbitrage", arbitrage],
+  ] as const) {
+    const control = replanAroundRunningWindows({ ...candidate, buyTapering: false }, ending).result;
+    const blocked = replanAroundRunningWindows(candidate, ending).result;
+    check(
+      `taper blocks ${label} buys before discharge`,
+      control.buys.some(window => window.endMs > QUARTER_END) &&
+        blocked.buys.length === 1 &&
+        blocked.buys[0].endMs === QUARTER_END,
+      JSON.stringify(control.buys)
+    );
+  }
+  const full = replanAroundRunningWindows({ ...stock, socPercent: 100, buyTapering: false }, ending).result;
+  check(
+    "no adjacent or delayed restart on a full battery",
+    full.buys.length === 1 && full.buys[0].endMs === QUARTER_END
+  );
+  const nextCheap = testDayStartMs + 2 * HOUR_MS;
+  const discharged = replanAroundRunningWindows(
+    {
+      ...taper,
+      prices: mkPrices(12, hour => (hour >= 2 && hour < 4 ? 0.3 : 1.55)),
+      houseLoadWattsAt: ms => (ms < nextCheap ? 4000 : 0),
+    },
+    ending
+  );
+  check(
+    "a later independent charge is still possible after the house has drained the battery",
+    discharged.result.buys.some(window => !window.hold && window.startMs >= nextCheap)
+  );
   const vetoed = replanAroundRunningWindows(
     {
       ...normal,

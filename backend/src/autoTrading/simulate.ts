@@ -49,6 +49,12 @@ export function simulate(
   );
   const floorRuntimeWh = (knobs.runtime_soc_floor_percent / 100) * cap;
   const floorEmergencyWh = (knobs.emergency_soc_floor_percent / 100) * cap;
+  // The runtime's SOC gate (scheduledBuyDecision.ts) stays latched across idle quarters and
+  // holds. A setting above 100% intentionally leaves charging unrestricted.
+  const stopPercent = input.runningBuyReplanEnabled ? knobs.only_buy_below_soc : undefined;
+  const stopWh = ((stopPercent ?? Infinity) / 100) * cap;
+  const resumeWh = ((knobs.start_buying_again_below_soc ?? stopPercent ?? Infinity) / 100) * cap;
+  let hitBuyLimit = stopPercent !== undefined && !!input.buySocLimitHit;
 
   let socWh = (input.socPercent / 100) * cap;
   let revenueSek = 0;
@@ -85,7 +91,13 @@ export function simulate(
     const sellSetW = Math.max(sellW[i], slot.fixedSellW);
     const requestedBuyW = Math.max(buyW[i], slot.fixedBuyW);
     // Runtime never does both at once (feedWhenNoSolar errors out) — selling wins in our model
-    const buySetW = sellSetW > 0 ? 0 : requestedBuyW;
+    let buySetW = sellSetW > 0 ? 0 : requestedBuyW;
+    if (hitBuyLimit && socWh < resumeWh) hitBuyLimit = false;
+    const gatedBuy = stopPercent !== undefined && buySetW > 0 && !isHoldWindow(buySetW, knobs.hold_enabled);
+    if (gatedBuy && (hitBuyLimit || !(socWh < stopWh))) {
+      hitBuyLimit = true;
+      buySetW = 0;
+    }
     // Judged before the hold branch, so a hold (a window) puts the switch back on the grid like any other
     if (offGridGaps && offGridBands) offGrid = offGridInSlot(offGrid, offGridGaps, i, socWh, offGridBands);
 
@@ -95,9 +107,8 @@ export function simulate(
       // grid. PV and the hold's net DC-in go into the battery: hold_net_dc_in_watts, what the measured holds
       // netted at the battery's terminals (the trickle less the inverter's own DC draw) whatever the window's
       // power, and only as far as the battery has room. The ledger's idle draw stays a battery draw: it tracks
-      // the hall's zero drift, which a hold doesn't move onto the grid. No baseline feed. The buy branch below
-      // credits PV to the house and the battery both and stops a window at 98 %; a hold runs the house from the
-      // grid at any SOC.
+      // the hall's zero drift, which a hold doesn't move onto the grid. No baseline feed. Unlike a charge,
+      // a hold runs the house from the grid at any SOC.
       const roomDcW = Math.max(0, (cap - socWh) / slot.durationH - slot.pvW * knobs.charge_efficiency);
       const netDcInW = Math.min(knobs.hold_net_dc_in_watts, roomDcW);
       const holdImportWh = holdGridDrawWatts(slot.houseW, netDcInW, knobs) * slot.durationH;
@@ -135,6 +146,8 @@ export function simulate(
 
     let exportW = 0;
     let gridChargeW = 0;
+    let chargingPvW = slot.pvW;
+    let balanceHours = slot.durationH;
     let slotImportWh = 0;
     // The meter's view of the slot (simulatedMeterCredit.ts): how far the feed's reading sits below exportW,
     // and what the meter counts on top of the slot's imports
@@ -149,12 +162,32 @@ export function simulate(
     // At zero headroom we model no charge. The battery then serves the house below, so billing
     // the house here as well would count its load twice.
     if (gridChargeW > 0) {
-      // AC charging: battery charges from grid, house is fed from grid too
-      const chargeImportW = Math.max(0, gridChargeW + slot.houseW + parasiticW - slot.pvW);
-      slotImportWh += chargeImportW * slot.durationH;
-      boughtWhPerSlot[i] = gridChargeW * slot.durationH;
+      // The phase limit (calculateChargingAmperage) already gave the house first call on PV.
+      // Only surplus PV can charge the pack. With the feature off keep legacy projections intact.
+      let chargeImportW = Math.max(0, gridChargeW + slot.houseW + parasiticW - slot.pvW);
+      if (input.runningBuyReplanEnabled) {
+        const unmetLoadW = slot.houseW + parasiticW - slot.pvW;
+        chargeImportW = gridChargeW + Math.max(0, unmetLoadW);
+        chargingPvW = Math.max(0, -unmetLoadW);
+      }
+      const hoursToStop =
+        gatedBuy && stopWh <= cap
+          ? (stopWh - socWh) / ((chargingPvW + gridChargeW) * knobs.charge_efficiency)
+          : Infinity;
+      const chargingHours = Math.min(slot.durationH, hoursToStop);
+      slotImportWh += chargeImportW * chargingHours;
+      boughtWhPerSlot[i] = gridChargeW * chargingHours;
       boughtWh += boughtWhPerSlot[i];
-      meterExtraImportW += extraImportWatts(chargeImportW, 1, "AC to DC", calibration);
+      meterExtraImportW += extraImportWatts(chargeImportW, chargingHours / slot.durationH, "AC to DC", calibration);
+      if (hoursToStop <= slot.durationH) hitBuyLimit = true;
+      if (chargingHours < slot.durationH) {
+        // The loop stops immediately at the threshold. Only the rest of this quarter runs
+        // as idle on the battery, including the baseline feed and its meter correction.
+        socWh = stopWh;
+        balanceHours -= chargingHours;
+        gridChargeW = 0;
+        buySetW = 0;
+      }
     }
 
     const sellingThisSlot = sellSetW > 0 && socWh > floorRuntimeWh;
@@ -184,7 +217,7 @@ export function simulate(
 
     let netBattW: number;
     if (gridChargeW > 0) {
-      netBattW = slot.pvW + gridChargeW;
+      netBattW = chargingPvW + gridChargeW;
     } else if (offGrid) {
       netBattW =
         slot.pvW - slot.houseW - offGridOwnDrawWatts(parasiticW, offGridFeedDrainW, knobs.grid_off_saving_watts);
@@ -193,8 +226,8 @@ export function simulate(
     }
     const deltaWh =
       netBattW >= 0
-        ? netBattW * knobs.charge_efficiency * slot.durationH
-        : (netBattW / knobs.discharge_efficiency) * slot.durationH;
+        ? netBattW * knobs.charge_efficiency * balanceHours
+        : (netBattW / knobs.discharge_efficiency) * balanceHours;
     socWh += deltaWh;
 
     if (socWh > cap) {
@@ -203,7 +236,7 @@ export function simulate(
       autoExportWh += overflowInBatteryWh / knobs.charge_efficiency;
       autoExportWPerSlot[i] = Math.round(overflowInBatteryWh / knobs.charge_efficiency / slot.durationH);
       revenueSek += (overflowInBatteryWh / knobs.charge_efficiency / 1000) * (spot + knobs.sell_bonus_sek_per_kwh);
-      overflowW = overflowInBatteryWh / knobs.charge_efficiency / slot.durationH;
+      overflowW = overflowInBatteryWh / knobs.charge_efficiency / balanceHours;
       socWh = cap;
     }
     if (socWh < floorEmergencyWh) {
@@ -213,10 +246,12 @@ export function simulate(
       slotImportWh += importedForHouseWh;
       shortfallImportWh += importedForHouseWh;
       socWh = floorEmergencyWh;
-      meterExtraImportW += passThroughExtraImportWatts(importedForHouseWh / slot.durationH, -netBattW, calibration);
+      meterExtraImportW +=
+        passThroughExtraImportWatts(importedForHouseWh / balanceHours, -netBattW, calibration) *
+        (balanceHours / slot.durationH);
     }
 
-    const exportedWh = exportW * slot.durationH;
+    const exportedWh = exportW * balanceHours;
     if (sellSetW > 0) {
       sellExportWh += exportedWh;
       sellExportWhPerSlot[i] = exportedWh;
@@ -227,7 +262,7 @@ export function simulate(
     // Credited at what the meter counts: less of the feed and the PV let through, more on top of the imports
     // (0 at the identity calibration). The energies above stay as the inverter sees them.
     const uncountedExportWh =
-      uncountedExportWatts(exportW + overflowW, feedReadingShortfallW, calibration) * slot.durationH;
+      uncountedExportWatts(exportW + overflowW, feedReadingShortfallW, calibration) * balanceHours;
     revenueSek -= (uncountedExportWh / 1000) * (spot + knobs.sell_bonus_sek_per_kwh);
     revenueSek -=
       ((meterExtraImportW * slot.durationH) / 1000) * (spot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
@@ -271,11 +306,15 @@ export function simulate(
   };
 }
 
-/** Ordinary house loads leave ~14.5 kW of a 15 kW buy, where the full-power estimate already fits
- * measured energy. Only a sustained reduction below 85% of this window's request changes the model. */
+/** Ordinary house loads leave ~14.5 kW of a 15 kW buy, where the full-power estimate already fits.
+ * Blend over the last two percentage points below 85% so ±1 W noise cannot repeatedly move the
+ * estimate by 2.25 kW and shift the end of a 15 kW window back and forth. */
 export function gridChargeWatts(slot: Slot, requestedWatts: number): number {
   const limit = slot.gridChargeLimitW;
-  return limit !== undefined && limit < 0.85 * requestedWatts ? Math.max(0, limit) : requestedWatts;
+  if (limit === undefined || !Number.isFinite(limit) || limit >= 0.85 * requestedWatts) return requestedWatts;
+  if (limit <= 0.83 * requestedWatts) return Math.max(0, limit);
+  const blend = (limit / requestedWatts - 0.83) / 0.02;
+  return limit + blend * (requestedWatts - limit);
 }
 
 /**

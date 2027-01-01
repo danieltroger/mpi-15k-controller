@@ -3,6 +3,7 @@
  * quarters have to pay their way again, even when the previous plan budgeted for them.
  */
 import { isHoldWindow } from "./plannerKnobBounds.ts";
+import { GRID_CHARGE_UP_TO_SOC_FRACTION } from "./simulate.ts";
 import { SLOT_MS } from "./slotDuration.ts";
 import type { CommittedBuy, PlannerInput, PlanResult, SimResult, Slot } from "./planner.types.ts";
 
@@ -49,11 +50,11 @@ export function protectChargeEnd(original: PlannerInput, resolved: PlannerInput,
   if (runningBuy && (!resolved.runningBuy || buyTapering || full)) {
     blockNextSlot(slots, full && resolved.runningBuy ? slots[0].endMs : runningBuy.endMs);
   }
-  if (buyTapering || full || runningBuyStepDownStarted) {
-    for (const window of original.fixedBuys) {
-      if (window.startMs <= nowMs && window.endMs > nowMs && !isHoldWindow(window.watts, original.knobs.hold_enabled)) {
-        blockNextSlot(slots, window.endMs);
-      }
+  for (const window of original.fixedBuys) {
+    if (window.startMs > nowMs || window.endMs <= nowMs || isHoldWindow(window.watts, original.knobs.hold_enabled))
+      continue;
+    if (buyTapering || full || runningBuyStepDownStarted || window.endMs - nowMs <= PROTECT_END_MS) {
+      blockNextSlot(slots, window.endMs);
     }
   }
 }
@@ -61,6 +62,34 @@ export function protectChargeEnd(original: PlannerInput, resolved: PlannerInput,
 function blockNextSlot(slots: Slot[], endMs: number) {
   const next = slots.find(slot => slot.startMs >= endMs);
   if (next) next.buyExtensionBlocked = true;
+}
+
+/**
+ * Check every trial, including later sales and holds that can change the room left for a buy.
+ * A taper says the pack may be full despite a low SOC reading. Measure room by the net energy
+ * discharged since its projected high point, with the same headroom the planner requires at
+ * full SOC. A pause by itself makes no room, nor can a new key after a pause reset the test.
+ */
+export function chargingFeasible(input: PlannerInput, slots: Slot[], buyW: number[], trial: SimResult): boolean {
+  if (!input.runningBuyReplanEnabled) return true;
+  const full = input.socPercent >= 100;
+  const needsDischarge = full || input.buyTapering;
+  const requiredWh = input.capacityWh * (1 - GRID_CHARGE_UP_TO_SOC_FRACTION);
+  let socWh = input.capacityWh * (input.socPercent / 100);
+  let peakWh = socWh;
+  let continuing = !full && !!input.runningBuy;
+  for (let index = 0; index < slots.length; index++) {
+    const planned = buyW[index] > 0 && slots[index].fixedBuyW === 0;
+    if (planned && trial.boughtWhPerSlot[index] <= 0) return false;
+    if (!needsDischarge) continue;
+    // The existing charge may still run as written while tapering. A later separate
+    // charge, including one after a user window, needs room each quarter.
+    if (index > 0 && !planned) continuing = false;
+    if (planned && !continuing && peakWh - socWh <= requiredWh) return false;
+    socWh = trial.socAfterSlot[index];
+    peakWh = Math.max(peakWh, socWh);
+  }
+  return true;
 }
 
 /** SOC at the last scheduled charge, including a fixed user buy. Holds and the unpriced tail don't set a target. */

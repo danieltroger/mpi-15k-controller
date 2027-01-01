@@ -13,6 +13,8 @@ import {
   withTerminalValue,
 } from "./plannerSelftestFixtures.ts";
 import { gridChargeWatts, simulate } from "./simulate.ts";
+import { replanAroundRunningWindows } from "./replanAroundRunningWindows.ts";
+import { evaluateReplan } from "./runningBuyRuntime.ts";
 
 const valuation = { tailSpot: 1, endEnergySekPerKwh: 0 };
 const input: PlannerInput = {
@@ -53,12 +55,68 @@ const disabled = { ...withFixed, runningBuyReplanEnabled: false };
 const fullPower = simulate(disabled, buildSlots(disabled), [0, 0, 0, 0], [0, 15000, 15000, 0], valuation);
 check("when disabled, even a supplied measurement has no effect", fullPower.boughtWh === 8750);
 const slot = buildSlots(input)[0];
+for (const pvW of [250, 600, 2000, 3000]) {
+  const sunny = simulate(input, [{ ...slot, pvW }], [0], [15000], valuation);
+  const dcChargeWh = sunny.endSocWh - 13000;
+  const inputWh = sunny.importWh + pvW * slot.durationH;
+  const outputWh = dcChargeWh / input.knobs.charge_efficiency + (slot.houseW + input.parasiticWatts) * slot.durationH;
+  check(
+    `a capped buy with ${pvW} W solar has a balanced energy ledger`,
+    Math.abs(inputWh - outputWh) < 1e-8 && sunny.importWh >= sunny.boughtWh
+  );
+}
+for (const pvW of [2000, 3000]) {
+  const limitEnd = testDayStartMs + 12 * HOUR_MS;
+  const sunny = withTerminalValue(
+    {
+      ...input,
+      capacityWh: 60000,
+      socPercent: 40,
+      parasiticWatts: 0,
+      prices: mkPrices(12, () => 2.5),
+      solarWattsAt: ms => (ms < fixed.endMs + HOUR_MS ? pvW : 0),
+      observedChargeLimit: { watts: 3400, untilMs: limitEnd },
+      committedBuy: { targetSocPercent: 70, validUntilMs: limitEnd },
+      knobs: {
+        ...baseKnobs,
+        max_buy_power_watts: 15000,
+        baseline_feed_watts: 0,
+        min_window_minutes: 15,
+        min_buy_saving_sek_per_kwh: 0.25,
+        terminal_value_min_saving_sek_per_kwh: 1,
+        min_sell_spot_sek_per_kwh: 4,
+      },
+    },
+    1.45
+  );
+  const owned = {
+    selling: {},
+    buying: {
+      [new Date(fixed.startMs).toISOString()]: {
+        end_time: new Date(fixed.endMs).toISOString(),
+        charging_power: 15000,
+      },
+    },
+  };
+  const { result, keepOwned } = replanAroundRunningWindows(sunny, owned);
+  const gate = evaluateReplan({ input: sunny, owned, result, keepOwned, gainGateSek: 2, nowMs: sunny.nowMs });
+  check(
+    `${pvW} W solar cannot justify extending a 2.50 SEK/kWh charge under the lower gain threshold`,
+    gate.missingKwh >= 2 && !gate.apply && result.buys.every(window => window.endMs <= fixed.endMs)
+  );
+}
 check(
   "the dead band is relative to each window and excludes exactly 85%",
   gridChargeWatts(slot, 4000) === 4000 &&
-    gridChargeWatts(slot, 4001) === 3400 &&
+    gridChargeWatts(slot, 4001) < 4001 &&
+    gridChargeWatts(slot, 4100) === 3400 &&
     gridChargeWatts(slot, 1500) === 1500 &&
     gridChargeWatts({ ...slot, gridChargeLimitW: 14500 }, 15000) === 15000
+);
+check(
+  "one watt either side of the dead band cannot change the model by kilowatts",
+  gridChargeWatts({ ...slot, gridChargeLimitW: 12749 }, 15000) > 14990 &&
+    gridChargeWatts({ ...slot, gridChargeLimitW: 12751 }, 15000) === 15000
 );
 const zero = simulate(input, [{ ...slot, gridChargeLimitW: 0 }], [0], [15000], valuation);
 check(

@@ -5,7 +5,7 @@
  * schedule ownership bookkeeping in scheduleOwnership.ts.
  */
 
-import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import { type Accessor, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { get_config_object } from "../config/config.ts";
 import { debugLog, logLog, warnLog } from "../utilities/logging.ts";
 import { msUntilNextLocalTime } from "../utilities/msUntilNextLocalTime.ts";
@@ -172,17 +172,27 @@ export function useAutoTrader({
     });
   });
 
-  // Separate effect: switching this live must not restart the daily, startup or guard timers.
+  useRunningBuyTimer(ctx, runningBuyMinutes, runPlan);
+
+  return {
+    autoTraderStatus: status,
+    triggerPlanNow: () => runPlan(ctx, { trigger: "manual", waitForTomorrow: false }),
+    clearTradingVetoes: () => clearTradingVetoes(ctx),
+  };
+}
+
+/** Separate effect so changing the cadence leaves the daily, startup and guard timers alone. */
+export function useRunningBuyTimer(ctx: TraderCtx, runningBuyMinutes: Accessor<number>, run: typeof runPlan) {
   createEffect(() => {
     const intervalMinutes = runningBuyMinutes();
-    if (!enabled() || !intervalMinutes) return;
+    if (!ctx.enabled() || !intervalMinutes) return;
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
       const nowMs = Date.now();
       timer = setTimeout(tick, msUntilRunningBuyCheck(nowMs, intervalMinutes));
-      const cfg = untrack(config);
-      if (!shouldCheckRunningBuy(cfg, nowMs, ctx.flags.planInFlight, untrack(nextDailyRunAt))) return;
-      void runPlan(ctx, {
+      const cfg = untrack(ctx.config);
+      if (!shouldCheckRunningBuy(cfg, nowMs, ctx.flags.planInFlight, untrack(ctx.nextDailyRunAt))) return;
+      void run(ctx, {
         trigger: "running-buy",
         waitForTomorrow: false,
         gainGateSek: cfg.automatic_trading.opportunistic_replan_min_gain_sek ?? 5,
@@ -192,12 +202,6 @@ export function useAutoTrader({
     timer = setTimeout(tick, msUntilRunningBuyCheck(Date.now(), intervalMinutes));
     onCleanup(() => clearTimeout(timer));
   });
-
-  return {
-    autoTraderStatus: status,
-    triggerPlanNow: () => runPlan(ctx, { trigger: "manual", waitForTomorrow: false }),
-    clearTradingVetoes: () => clearTradingVetoes(ctx),
-  };
 }
 
 /**

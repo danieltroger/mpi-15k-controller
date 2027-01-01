@@ -12,7 +12,7 @@ export type FixedWindow = { startMs: number; endMs: number; watts: number };
 export type CommittedBuy = { targetSocPercent: number; validUntilMs: number };
 /**
  * Knobs are the automatic_trading config section verbatim (spread it in), plus what lives elsewhere
- * in the config: the runtime sell cutoff, the baseline night feed, the meter calibration and the grid-off
+ * in the config: the runtime sell and buy cutoffs, the baseline night feed, the meter calibration and the grid-off
  * switch's settings. The callers pass the knobs of plannerKnobBounds.ts corrected to their bounds.
  */
 export type PlannerKnobs = Pick<
@@ -62,6 +62,9 @@ export type PlannerKnobs = Pick<
   opportunistic_replan_min_gain_sek?: number;
   /** scheduled_power_selling.only_sell_above_soc — where the runtime cuts selling off */
   runtime_soc_floor_percent: number;
+  /** The charge loop's stop/resume thresholds, in percent. Older simulations omit these. */
+  only_buy_below_soc?: number;
+  start_buying_again_below_soc?: number;
   /** feed_from_battery_when_no_solar.feed_amount_watts */
   baseline_feed_watts: number;
   /** The meter_calibration section, corrected to its bounds: revenue is credited at what the meter counts (simulate.ts) */
@@ -120,6 +123,8 @@ export type PlannerInput = {
   fixedBuys: FixedWindow[];
   /** Off (or absent) leaves every running charge fixed and all power estimates at the requested setpoint. */
   runningBuyReplanEnabled?: boolean;
+  /** The charge loop already hit the stop threshold and is waiting for SOC to fall below the resume threshold. */
+  buySocLimitHit?: boolean;
   /** Smoothed power the grid connection can spare for charging. */
   observedChargeLimit?: { watts: number; untilMs: number };
   /** A charging entry we own, kept through the current quarter when it is safe to re-plan. */
