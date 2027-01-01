@@ -9,8 +9,9 @@
  * - off the grid before it, the battery starts it from min_soc_percent up to below auto_full_soc_percent.
  * There the inverter feeds nothing to the grid and draws grid_off_saving_watts less from the battery: the night
  * feed's battery drain stays, since the inverter burns most of what the feed covered itself (the meter counts
- * ~nothing of the feed, simulatedMeterCredit.ts), and the saving is the whole battery-side difference. Off, none
- * of this runs and simulate is exactly the one without it.
+ * ~nothing of the feed, simulatedMeterCredit.ts), and the saving is the whole battery-side difference. The meter
+ * still counts grid_off_import_watts, at the quarter's buy price: the open relay leaves the inverter's grid side
+ * powered. Off, none of this runs and simulate is exactly the one without it.
  *
  * Left out: the live switch's own conditions (stale readings, the energy-settings restore, the rate limit, a failed
  * switch), a 0 W fixed window (a slot carries no flag for one), and the switch's state when the plan starts: the
@@ -106,12 +107,13 @@ export function autoGridOffModelled(knobs: Pick<PlannerKnobs, "grid_off">): bool
 
 /** The plan note on the quarters modelled off the grid, while automatic grid-off is modelled */
 export function autoGridOffNote(
-  knobs: Pick<PlannerKnobs, "grid_off" | "grid_off_saving_watts">,
+  knobs: Pick<PlannerKnobs, "grid_off" | "grid_off_saving_watts" | "grid_off_import_watts">,
   result: Pick<SimResult, "offGridHours">
 ): string | undefined {
   if (!autoGridOffModelled(knobs)) return undefined;
   const settings = knobs.grid_off;
-  return `Automatic grid-off: ${result.offGridHours.toFixed(1)} h modelled off the grid (no night-feed credit there, the battery drains ${knobs.grid_off_saving_watts} W less): idle quarters ${settings.reconnect_before_window_minutes} min clear of any window, switching off from ${settings.min_soc_percent + settings.switch_on_soc_margin_percent} % to below ${settings.auto_resume_soc_percent} % SOC with ${settings.auto_min_off_minutes} min ahead, back on below ${settings.min_soc_percent} % or at ${settings.auto_full_soc_percent} %`;
+  const importNote = knobs.grid_off_import_watts > 0 ? `, the meter imports ${knobs.grid_off_import_watts} W` : "";
+  return `Automatic grid-off: ${result.offGridHours.toFixed(1)} h modelled off the grid (no night-feed credit there, the battery drains ${knobs.grid_off_saving_watts} W less${importNote}): idle quarters ${settings.reconnect_before_window_minutes} min clear of any window, switching off from ${settings.min_soc_percent + settings.switch_on_soc_margin_percent} % to below ${settings.auto_resume_soc_percent} % SOC with ${settings.auto_min_off_minutes} min ahead, back on below ${settings.min_soc_percent} % or at ${settings.auto_full_soc_percent} %`;
 }
 
 /**

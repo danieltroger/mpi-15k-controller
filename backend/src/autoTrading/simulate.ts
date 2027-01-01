@@ -5,7 +5,8 @@
  * local search in sellConsolidation.ts, which is why it lives in its own module. The revenue is what the utility
  * meter will count (knobs.meter_calibration, simulatedMeterCredit.ts); the energies and the SOC stay as the
  * inverter sees them. With grid_off.auto_enabled the idle quarters automatic grid-off would have off the grid
- * feed nothing to the grid and drain the battery grid_off_saving_watts less (simulateGridOff.ts).
+ * feed nothing to the grid, drain the battery grid_off_saving_watts less and import grid_off_import_watts at the
+ * meter (simulateGridOff.ts).
  */
 
 import { rampedSlotExport, sellRampWattsPerMinute } from "./feedInRamp.ts";
@@ -106,11 +107,14 @@ export function simulate(
       // power, and only as far as the battery has room. The ledger's idle draw stays a battery draw: it tracks
       // the hall's zero drift, which a hold doesn't move onto the grid. No baseline feed. Unlike a charge,
       // a hold runs the house from the grid at any SOC.
-      const roomDcW = Math.max(0, (cap - socWh) / slot.durationH - slot.pvW * knobs.charge_efficiency);
-      const netDcInW = Math.min(knobs.hold_net_dc_in_watts, roomDcW);
+      const pvDcW = slot.pvW * knobs.charge_efficiency;
+      const roomDcW = Math.max(0, (cap - socWh) / slot.durationH - pvDcW);
+      // A net DC-in below 0 takes only what is left above the emergency floor, the grid carries the rest: below it, the
+      // next idle quarter would lift the battery back up as a cheap import, energy no charge ever brought in
+      const givableDcW = Math.max(0, (socWh - floorEmergencyWh) / slot.durationH + pvDcW);
+      const netDcInW = Math.max(-givableDcW, Math.min(knobs.hold_net_dc_in_watts, roomDcW));
       const holdImportWh = holdGridDrawWatts(slot.houseW, netDcInW, knobs) * slot.durationH;
-      socWh +=
-        (slot.pvW * knobs.charge_efficiency + netDcInW - parasiticW / knobs.discharge_efficiency) * slot.durationH;
+      socWh += (pvDcW + netDcInW - parasiticW / knobs.discharge_efficiency) * slot.durationH;
       if (socWh > cap) {
         // PV beyond the battery's room flows to the grid by itself, as in a full battery's idle slot
         const overflowInBatteryWh = socWh - cap;
@@ -150,7 +154,8 @@ export function simulate(
     // and what the meter counts on top of the slot's imports
     let feedReadingShortfallW = 0;
     let overflowW = 0;
-    let meterExtraImportW = 0;
+    // Off the grid the inverter reads 0, but the meter counts what its grid side still draws (a window is never off it)
+    let meterExtraImportW = offGrid ? knobs.grid_off_import_watts : 0;
     const ratingHeadroomW = knobs.inverter_max_ac_output_watts - slot.houseW;
 
     if (buySetW > 0 && socWh < cap * GRID_CHARGE_UP_TO_SOC_FRACTION) {
@@ -200,7 +205,7 @@ export function simulate(
       if (buySetW === 0 && slot.pvW < slot.houseW + parasiticW + BASELINE_FEED_SOLAR_MARGIN_WATTS) {
         // Baseline "feed when no solar" that nets out the inverter's constant grid draw. It drains the battery by
         // the whole setpoint, but the meter counts little of it: at 300 W about nothing (simulatedMeterCredit.ts).
-        // Off the grid the feed holds (gridOffInForce) and the meter reads 0, but the inverter still burns most of
+        // Off the grid the feed holds (gridOffInForce) and nothing is exported, but the inverter still burns most of
         // what the feed covered: the drain stays, its credit and its meter terms don't
         if (offGrid) offGridFeedDrainW = knobs.baseline_feed_watts;
         else {

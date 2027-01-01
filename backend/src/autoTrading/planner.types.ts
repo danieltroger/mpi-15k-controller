@@ -57,6 +57,7 @@ export type PlannerKnobs = Pick<
   | "hold_min_window_minutes"
   | "hold_bridge_minutes"
   | "grid_off_saving_watts"
+  | "grid_off_import_watts"
 > & {
   /** Also the gain required to interrupt a running charge to buy later. */
   opportunistic_replan_min_gain_sek?: number;

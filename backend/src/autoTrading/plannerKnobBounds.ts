@@ -21,6 +21,7 @@ export type BoundedPlannerKnobName = keyof Pick<
   | "terminal_value_solar_lookahead_hours"
   | "terminal_value_solar_forecast_max_age_hours"
   | "grid_off_saving_watts"
+  | "grid_off_import_watts"
   | "running_buy_replan_interval_minutes"
   | "observed_charge_limit_hours"
   | HoldKnobName
@@ -145,6 +146,14 @@ export const PLANNER_KNOB_BOUNDS = {
   // default until a measurement in Off-Grid III itself (planned 2026-11-09). Above the measured ~110 W the planner
   // counts on battery the nights don't leave.
   grid_off_saving_watts: { defaultValue: 45, min: 0, max: 200, unit: "W", step: 5 },
+  // With grid_off.auto_enabled: what the utility meter still counts per quarter off the grid. The inverter's own grid
+  // side stays powered with the relay open; its reading says 0. E.ON's meter, the shed taken off: 68–72 W in every
+  // off-grid quarter of 2026-11-06 → 11-10 and again on 12-29, 0 with the grid breaker off. Ships at 0, the plans as
+  // before it: the default saving above is about the net of the measured pair (~108 W of battery less ~70 W of import).
+  // Set it together with grid_off_saving_watts and the two hold figures below, never alone: counting it makes off the
+  // grid look worse, a hold's real cost makes holding look worse, and on the live settings the two errors about
+  // cancelled. Well above the measured figure the planner holds or idles on the grid instead of going off it.
+  grid_off_import_watts: { defaultValue: 0, min: 0, max: 200, unit: "W", step: 5 },
   // The charge power of a hold window (holdAllocation.ts): the runtime turns it into battery amps (watts /
   // battery volts, rounded, at least 1 A), so 50 W is MUCHGC0010 and 100 W MUCHGC0020. The 2025-01, 2025-11
   // and 2026-03 low-current windows charged ~4 A (~200 W) whatever 1–4 A was commanded, so the battery may
@@ -165,19 +174,28 @@ export const PLANNER_KNOB_BOUNDS = {
   // harness charged the inverter's ~140 W idle draw on top of the 170 W and found about nothing; pairing the
   // holds' DC-in with the Oct 2026 drain (~300 W, a later hall zero) showed ~180. Only a drain and a DC-in
   // measured a few days apart add up. This is the meter-level overhead, which the meter calibration doesn't add to.
+  // The live holds of 2026-11-05 → 12-28 draw more: 246 dark quarters against E.ON's meter, the shed taken off, give
+  // meter − house 254 W with the battery giving 31 W, so ~280 W here (271 in November, 293 in December).
   hold_overhead_watts: { defaultValue: 170, min: 0, max: 1000, unit: "W", step: 10 },
   // What a hold nets into the battery at its terminals, as hall sensor 2 shows it: the charger's trickle less
   // the inverter's own DC draw. The simulation credits the battery this (and the grid pays it over the charge
   // efficiency); negative = the battery still gives a little. The 2 A-class holds of 2025-11-01 and 2026-01-25
   // netted 36–38 W (minute means −50…+55 W) although the inverter reported ~4 A: crediting hold_power_watts × 0.95
   // (95 W at 100 W), as before, made holds look ~55 W better per hour than measured. 6 A holds netted ~210 W.
-  // Re-measure it under today's hall calibration before relying on it: the zero has moved 100+ W between seasons.
+  // The live holds since 2026-11-05 take a little out of the battery instead: −31 W over the 246 quarters above
+  // (−53 in November, −18 in December). The zero has moved 100+ W between seasons, so set this and hold_overhead_watts
+  // from the same quarters: only their sum is what a hold costs the grid.
   hold_net_dc_in_watts: { defaultValue: 40, min: -300, max: HOLD_CLASS_MAX_WATTS, unit: "W", step: 10 },
   // A held quarter must gain this much per kWh the hold draws from the grid in it (the house, the overhead and the
   // net DC-in), so a hold the overhead or a forecast miss turns into a loss stays out. The denominator used to be
   // the house plus the ledger's idle draw: ~0 W live but 140 W in the backtest's planner, so the live margin was
   // ~20 % laxer than the one backtested. In the #84 backtest 0.2 was positive in every winter at every overhead
-  // from 0 to 150 W; 0.1 lost in some winter from 50 W up, and 0 up to ~140 SEK.
+  // from 0 to 150 W; 0.1 lost in some winter from 50 W up, and 0 up to ~140 SEK. In the #99 backtest (automatic
+  // grid-off on, holds and the meter as measured live, winters 22-23 → 25-26) 0 is what earns, whichever figures the
+  // planner has: against 0.2 with the hold figures of 2025-26 it gains 30 ± 14 SEK a winter with those same figures
+  // and 28 ± 14 with the measured ones (hold_overhead_watts 280, hold_net_dc_in_watts -30, grid_off_import_watts 70).
+  // At 0.2 the measured ones gain nothing (-6 ± 13). They are the insurance that goes with 0: if a hold draws 50 W more
+  // than measured, 0 loses ~9 SEK a season with the old figures and still gains ~6 with the measured ones (one run).
   hold_margin_sek_per_kwh: { defaultValue: 0.2, min: 0, max: 1, unit: "SEK/kWh", step: 0.05 },
   // Hold runs shorter than this are dropped: each window is an EDB1/EDB0 pair and two charge-current writes.
   // 30–60 min with 30 min bridging gave 0.5–0.7 windows a day at the same value as 15 min.

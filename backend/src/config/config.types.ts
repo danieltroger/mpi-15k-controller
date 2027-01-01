@@ -144,6 +144,12 @@ export type AutomaticTradingConfig = {
    */
   grid_off_saving_watts: number;
   /**
+   * With grid_off.auto_enabled, what the utility meter still imports in a quarter the plan models off the grid (the
+   * inverter's own grid side; its reading says 0), charged at the quarter's buy price. Bounds in plannerKnobBounds.ts,
+   * clamped. 0 = not counted.
+   */
+  grid_off_import_watts: number;
+  /**
    * Minutes the inverter takes to ramp grid feed-in from 0 to the full inverter_max_ac_output_watts
    * (grid safety). It's a rate: a smaller target is reached proportionally sooner, and a mid-run
    * step-up ramps too. Decreases are immediate.

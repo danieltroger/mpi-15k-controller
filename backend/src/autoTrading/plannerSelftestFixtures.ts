@@ -75,6 +75,8 @@ export const baseKnobs: PlannerKnobs = {
   // Automatic grid-off off, like the config default: simulateGridOff.selftest.ts switches it on
   grid_off: DEFAULT_GRID_OFF_SETTINGS,
   grid_off_saving_watts: 45,
+  // 0, like the config default: plannerMeasuredIdle.selftest.ts sets it
+  grid_off_import_watts: 0,
 };
 
 /** The input with the terminal value on (the trailing source) at the given expected spot */

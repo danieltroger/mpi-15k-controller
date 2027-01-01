@@ -91,6 +91,7 @@ export function plannerKnobsFromConfig(cfg: Config): PlannerKnobs {
     hold_min_window_minutes: boundedTradingKnob("hold_min_window_minutes", tradingConfig.hold_min_window_minutes),
     hold_bridge_minutes: boundedTradingKnob("hold_bridge_minutes", tradingConfig.hold_bridge_minutes),
     grid_off_saving_watts: boundedTradingKnob("grid_off_saving_watts", tradingConfig.grid_off_saving_watts),
+    grid_off_import_watts: boundedTradingKnob("grid_off_import_watts", tradingConfig.grid_off_import_watts),
     runtime_soc_floor_percent: Number(cfg.scheduled_power_selling.only_sell_above_soc),
     only_buy_below_soc: Number(cfg.scheduled_power_buying.only_buy_below_soc),
     start_buying_again_below_soc: Number(cfg.scheduled_power_buying.start_buying_again_below_soc),

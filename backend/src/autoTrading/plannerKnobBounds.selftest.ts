@@ -27,6 +27,7 @@ const CASES: { knobName: BoundedPlannerKnobName; inBounds: number; tooLow: numbe
   { knobName: "terminal_value_solar_lookahead_hours", inBounds: 24, tooLow: -12, tooHigh: 240 },
   { knobName: "terminal_value_solar_forecast_max_age_hours", inBounds: 6, tooLow: 0, tooHigh: 100 },
   { knobName: "grid_off_saving_watts", inBounds: 80, tooLow: -10, tooHigh: 500 },
+  { knobName: "grid_off_import_watts", inBounds: 70, tooLow: -10, tooHigh: 500 },
   { knobName: "hold_power_watts", inBounds: 200, tooLow: 20, tooHigh: 5000 },
   { knobName: "hold_overhead_watts", inBounds: 150, tooLow: -50, tooHigh: 2000 },
   // The one knob that may be negative (the battery still giving a little during a hold): clamped, not reset
@@ -93,12 +94,23 @@ check(
 );
 const knobs = plannerKnobsFromConfig({
   ...default_config,
-  automatic_trading: { ...default_config.automatic_trading, hold_power_watts: 5000, hold_bridge_minutes: -15 },
+  automatic_trading: {
+    ...default_config.automatic_trading,
+    hold_power_watts: 5000,
+    hold_bridge_minutes: -15,
+    hold_net_dc_in_watts: -30,
+    grid_off_import_watts: 900,
+  },
 });
 check(
   "plannerKnobsFromConfig hands the planner the clamped hold knobs",
   knobs.hold_power_watts === 300 && knobs.hold_bridge_minutes === PLANNER_KNOB_BOUNDS.hold_bridge_minutes.defaultValue,
   `(${knobs.hold_power_watts} W, ${knobs.hold_bridge_minutes} min)`
+);
+check(
+  "…a hold that takes from the battery as it is set, and the meter's import off the grid clamped",
+  knobs.hold_net_dc_in_watts === -30 && knobs.grid_off_import_watts === PLANNER_KNOB_BOUNDS.grid_off_import_watts.max,
+  `(${knobs.hold_net_dc_in_watts} W, ${knobs.grid_off_import_watts} W)`
 );
 const gridOffKnobs = plannerKnobsFromConfig({
   ...default_config,

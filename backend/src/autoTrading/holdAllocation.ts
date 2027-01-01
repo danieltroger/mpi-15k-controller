@@ -114,7 +114,10 @@ export function holdNote(
   const knobs = input.knobs;
   const hours = holdSlots.reduce((sum, slotIndex) => sum + slots[slotIndex].durationH, 0);
   const gridKwh = holdGridImportKwh(context, holdSlots);
-  return `Holding in ${windowCount} window(s), ${hours.toFixed(1)} h: the house runs on the grid at cheap hours (~${gridKwh.toFixed(1)} kWh) and the battery keeps its energy — ${knobs.hold_power_watts} W windows netting ${knobs.hold_net_dc_in_watts} W into the battery, ${knobs.hold_overhead_watts} W assumed extra grid draw, ${knobs.hold_margin_sek_per_kwh} SEK/kWh margin${budgetNote}`;
+  const netDcInW = knobs.hold_net_dc_in_watts;
+  const batteryNote =
+    netDcInW < 0 ? `taking ${-netDcInW} W out of the battery` : `netting ${netDcInW} W into the battery`;
+  return `Holding in ${windowCount} window(s), ${hours.toFixed(1)} h: the house runs on the grid at cheap hours (~${gridKwh.toFixed(1)} kWh) and the battery keeps its energy — ${knobs.hold_power_watts} W windows ${batteryNote}, ${knobs.hold_overhead_watts} W assumed extra grid draw, ${knobs.hold_margin_sek_per_kwh} SEK/kWh margin${budgetNote}`;
 }
 
 /** The greedy: every holdable quarter once, cheapest first (the earlier one on a tie) */
