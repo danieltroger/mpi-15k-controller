@@ -72,10 +72,8 @@ function testLiveTimer() {
 }
 
 async function testStore() {
-  let nowMs = NOW;
-  Date.now = () => nowMs;
   globalThis.fetch = async () => {
-    nowMs += 30_000;
+    mock.timers.tick(30_000);
     return darkWeather();
   };
   const ctx = trader();

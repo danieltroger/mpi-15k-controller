@@ -2,6 +2,7 @@
 import { promises as fs } from "fs";
 import os from "os";
 import path from "path";
+import { mock } from "node:test";
 import { default_config } from "../config/config.ts";
 import type { Config } from "../config/config.types.ts";
 import { useSolarModelStatePathForTests } from "../solar/solarModelStore.ts";
@@ -25,11 +26,15 @@ export const PRICES = {
   fetchedAtMs: NOW,
 };
 
+/**
+ * The clock starts at NOW; move it with mock.timers. Replacing Date.now alone leaves new Date() on the real
+ * clock, and a plan stamped with that looks newer or older than the charge it planned.
+ */
 export async function withTemporaryStore(test: () => Promise<void>) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "running-buy-selftest-"));
   const oldEntry = process.argv[1];
   const oldFetch = globalThis.fetch;
-  const oldClock = Date.now;
+  mock.timers.enable({ apis: ["Date"], now: NOW });
   try {
     // The state store lives one directory above the entry point, including in these selftests.
     await fs.mkdir(path.join(directory, "src"));
@@ -41,7 +46,7 @@ export async function withTemporaryStore(test: () => Promise<void>) {
   } finally {
     process.argv[1] = oldEntry;
     globalThis.fetch = oldFetch;
-    Date.now = oldClock;
+    mock.timers.reset();
     await fs.rm(directory, { recursive: true, force: true });
   }
 }
