@@ -145,10 +145,11 @@ function mixedChargeProjection(
       return true;
   }
   // Even a completely removed user entry can leave a trace in the old projected total.
-  // Use an upper bound including the whole first quarter, allowing for 0.1 kWh rounding.
-  const firstSlot = Math.floor(generated / SLOT_MS) * SLOT_MS;
+  // The first quarter is partial. Allow five seconds for computing and recording the plan
+  // and half a displayed 0.1 kWh step for rounding. A longer delay errs toward no allowance.
+  const earliestStart = generated - 5_000;
   const upperWh = automatic.reduce((sum, [key, entry]) => {
-    const spanMs = Math.max(0, Date.parse(entry.end_time) - Math.max(Date.parse(key), firstSlot));
+    const spanMs = Math.max(0, Date.parse(entry.end_time) - Math.max(Date.parse(key), earliestStart));
     return sum + (entry.charging_power * spanMs) / 3_600_000;
   }, 0);
   return plannedKwh * 1000 > upperWh + 50;

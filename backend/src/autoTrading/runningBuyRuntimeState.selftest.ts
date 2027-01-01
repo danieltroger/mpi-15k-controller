@@ -254,6 +254,12 @@ function testOwnership() {
   user.state.owned_entries.buying = {};
   reconcileOwnership(user, user.config(), NOW);
   check("an old user-only schedule never seeds a planner commitment", !user.state.committed_buy);
+  const partial = trader();
+  // At 00:55 the first ten minutes of an owned quarter are gone. Counting them again
+  // would hide a deleted 9 kW quarter behind a spurious 2.5 kWh of owned charging.
+  partial.state.last_plan!.projection.plannedBuyKwh = 56;
+  reconcileOwnership(partial, partial.config(), NOW);
+  check("a partial first quarter cannot hide energy from a deleted manual buy", partial.state.committed_buy === null);
   for (const removed of [false, true]) {
     const mixed = trader();
     const ownedKey = iso(END - SLOT_MS);

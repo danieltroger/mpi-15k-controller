@@ -62,7 +62,7 @@ function legacyState(): AutoTraderState {
         plannedSellKwh: 0,
         autoExportKwh: 0,
         unavoidableImportKwh: 0,
-        plannedBuyKwh: 56,
+        plannedBuyKwh: 53.8, // 00:55 to 04:30 at 15 kW, rounded to one decimal
         estimatedRevenueSek: -90,
         baselineRevenueSek: -120,
       },
