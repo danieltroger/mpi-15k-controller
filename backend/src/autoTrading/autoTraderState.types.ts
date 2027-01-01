@@ -1,4 +1,4 @@
-import type { ExpectedSpotEstimate, PlanProjection, SocSeriesPoint } from "./planner.types.ts";
+import type { CommittedBuy, ExpectedSpotEstimate, PlanProjection, SocSeriesPoint } from "./planner.types.ts";
 
 /**
  * Pure type declarations for the auto trader's persisted state and its published status. Kept free
@@ -54,6 +54,11 @@ export type OwnedWindowReason = {
 export type FinishedWindow = Pick<StateWindow, "start" | "end" | "watts" | "kind" | "hold" | "reason">;
 
 export type AutoTraderState = {
+  /**
+   * End-of-charge SOC the plan allowed the lower buying margin for, expiring at its original horizon.
+   * Missing on legacy plans. Null means deliberately forgotten, so a restart can't seed it again.
+   */
+  committed_buy?: CommittedBuy | null;
   last_plan?: {
     generated_at: string;
     trigger: string;

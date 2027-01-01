@@ -23,6 +23,7 @@ import { elpatronSwitching } from "./elpatronSwitching.ts";
 import { shouldSellPower } from "./feeding/shouldSellPower.ts";
 import { NowProvider } from "./utilities/useNow.ts";
 import { useShouldBuyPower } from "./buying/useShouldBuyPower.ts";
+import { useObservedCharge } from "./buying/useObservedCharge.ts";
 import { MQTTValuesProvider, useFromMqttProvider } from "./mqttValues/MQTTValuesProvider.ts";
 import { useCurrentMeasuring } from "./currentMeasuring/useCurrentMeasuring.ts";
 import { InverterCommsProvider, useInverterComms } from "./inverterComms/InverterCommsProvider.ts";
@@ -137,24 +138,12 @@ function main() {
 
                     pollSpotPricesForFrontend(config);
 
-                    const [autoTraderErrored, setAutoTraderErrored] = createSignal(false);
-                    const autoTrader = createMemo(() => {
-                      if (autoTraderErrored()) return;
-                      return catchError(
-                        () => useAutoTrader({ configSignal: configResourceValue }),
-                        e => {
-                          setAutoTraderErrored(true);
-                          errorLog("Auto trader errored", e, "restarting in 60s");
-                          setTimeout(() => setAutoTraderErrored(false), 60_000);
-                        }
-                      );
-                    });
-
                     const { exportAmountForSelling, overheatSellStop } = shouldSellPower(config);
-                    const { chargingAmperageForBuying, holdWindowInForce } = useShouldBuyPower({
+                    const buying = useShouldBuyPower({
                       config,
                       temperatures,
                     });
+                    const { chargingAmperageForBuying, holdWindowInForce } = buying;
 
                     const { mqttValues } = useFromMqttProvider();
                     const { $usbValues, inverterStatus } = useInverterComms();
@@ -179,6 +168,30 @@ function main() {
                     const chargingAmperageForBuyingOnGrid = createMemo(() =>
                       gridOff.gridOffInForce() ? 0 : chargingAmperageForBuying()
                     );
+                    // The feeding effect owns the setter graph. While it restarts, don't reshape a live buy.
+                    let readBuyStepDown: (() => boolean) | undefined;
+                    const observedCharge = useObservedCharge({
+                      config,
+                      gridOffInForce: gridOff.gridOffInForce,
+                      ...buying,
+                    });
+                    const [autoTraderErrored, setAutoTraderErrored] = createSignal(false);
+                    const autoTrader = createMemo(() => {
+                      if (autoTraderErrored()) return;
+                      return catchError(
+                        () =>
+                          useAutoTrader({
+                            configSignal: configResourceValue,
+                            observedCharge,
+                            buyStepDownStarted: () => readBuyStepDown?.() ?? true,
+                          }),
+                        e => {
+                          setAutoTraderErrored(true);
+                          errorLog("Auto trader errored", e, "restarting in 60s");
+                          setTimeout(() => setAutoTraderErrored(false), 60_000);
+                        }
+                      );
+                    });
                     catchError(
                       () =>
                         startAlertRules({
@@ -230,11 +243,12 @@ function main() {
                           setLastChangingFeedWhenNoSolarReason(obj);
                           setLastFeedWhenNoSolarReason(obj);
                           onCleanup(() => {
+                            readBuyStepDown = undefined;
                             const obj = { what: feedWhenNoSolarDead, when: +new Date() };
                             setLastChangingFeedWhenNoSolarReason(obj);
                             setLastFeedWhenNoSolarReason(obj);
                           });
-                          return feedWhenNoSolar({
+                          readBuyStepDown = feedWhenNoSolar({
                             configSignal: configResourceValue,
                             isCharging: () => isCharging()?.(),
                             setLastChangingReason: setLastChangingFeedWhenNoSolarReason,
@@ -242,7 +256,7 @@ function main() {
                             exportAmountForSelling,
                             chargingAmperageForBuying: chargingAmperageForBuyingOnGrid,
                             gridOffInForce: gridOff.gridOffInForce,
-                          });
+                          }).buyStepDownStarted;
                         },
                         e => {
                           setFeedWhenNoSolarErrored(true);

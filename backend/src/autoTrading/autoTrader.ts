@@ -12,15 +12,23 @@ import { msUntilNextLocalTime } from "../utilities/msUntilNextLocalTime.ts";
 import { useInfluxClient } from "../utilities/InfluxClientProvider.ts";
 import { useBatteryValuesProvider } from "../battery/BatteryValuesProvider.ts";
 import { useFromMqttProvider } from "../mqttValues/MQTTValuesProvider.ts";
-import { type AutoTraderStatus, EMPTY_STATE, loadAutoTraderState, saveAutoTraderState } from "./autoTraderState.ts";
+import { type AutoTraderStatus, EMPTY_STATE, saveAutoTraderState } from "./autoTraderState.ts";
 import { settleRecentDays } from "./tradingPerformance.ts";
 import { correctedMeterCalibration } from "../grid/correctedMeterCalibration.ts";
-import { refreshStatus, type TraderCtx, withScheduleLock } from "./traderContext.ts";
+import { ensureStateLoaded, refreshStatus, type TraderCtx, withScheduleLock } from "./traderContext.ts";
 import { reconcileOwnership } from "./scheduleOwnership.ts";
 import { runPlan, runPlanWithRecovery } from "./planRun.ts";
 import { runGuard } from "./reserveGuard.ts";
+import { boundedTradingKnob } from "./plannerKnobs.ts";
+import { hasScheduledCharge, msUntilRunningBuyCheck, shouldCheckRunningBuy } from "./runningBuyRuntime.ts";
 
-export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnType<typeof get_config_object>> }) {
+export function useAutoTrader({
+  configSignal,
+  observedCharge,
+  buyStepDownStarted,
+}: {
+  configSignal: Awaited<ReturnType<typeof get_config_object>>;
+} & Pick<TraderCtx, "observedCharge" | "buyStepDownStarted">) {
   const [config, setConfig] = configSignal;
   const { clampedSocAh } = useBatteryValuesProvider();
   const { mqttValues } = useFromMqttProvider();
@@ -32,6 +40,8 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
     config,
     setConfig,
     clampedSocAh,
+    observedCharge,
+    buyStepDownStarted,
     gridPowerReading: () => mqttValues.ac_input_total_active_power,
     influxClient: useInfluxClient(),
     enabled,
@@ -53,6 +63,13 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
   const planAtMemo = createMemo(() => config().automatic_trading?.plan_at_local_time);
   const guardMinutesMemo = createMemo(() => config().automatic_trading?.guard_interval_minutes);
   const replanMinutesMemo = createMemo(() => config().automatic_trading?.opportunistic_replan_interval_minutes ?? 0);
+
+  const runningBuyMinutes = createMemo(() =>
+    boundedTradingKnob(
+      "running_buy_replan_interval_minutes",
+      config().automatic_trading.running_buy_replan_interval_minutes
+    )
+  );
 
   createEffect(() => {
     if (!enabled()) {
@@ -95,6 +112,8 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
     if (replanMinutes > 0) {
       replanTimer = setInterval(() => {
         if (ctx.flags.planInFlight) return;
+        // A running charge already has a check aligned to the price quarter.
+        if (untrack(runningBuyMinutes) && hasScheduledCharge(untrack(config), Date.now())) return;
         const lastPlanMs = ctx.state.last_plan ? +new Date(ctx.state.last_plan.generated_at) : 0;
         if (Date.now() - lastPlanMs < 45 * 60_000) return; // fresh plan — nothing to improve yet
         const gainGate = untrack(config).automatic_trading.opportunistic_replan_min_gain_sek ?? 5;
@@ -110,10 +129,7 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
     }
 
     const startupTimer = setTimeout(async () => {
-      if (!ctx.flags.stateLoaded) {
-        ctx.state = await loadAutoTraderState();
-        ctx.flags.stateLoaded = true;
-      }
+      await ensureStateLoaded(ctx);
       const lastPlan = ctx.state.last_plan;
       const horizonEnd = lastPlan ? +new Date(lastPlan.horizon_end) : 0;
       const stale = !lastPlan || horizonEnd < Date.now() + 6 * 3600 * 1000;
@@ -121,8 +137,10 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
         logLog("Auto trader: no fresh plan on startup — generating one");
         await runPlanWithRecovery(ctx, "startup", false);
       } else {
-        reconcileOwnership(ctx, untrack(config));
-        await saveAutoTraderState(ctx.state);
+        await withScheduleLock(ctx, async () => {
+          reconcileOwnership(ctx, untrack(config));
+          await saveAutoTraderState(ctx.state);
+        });
         refreshStatus(ctx, { note: "startup: existing plan still fresh" });
       }
       // catch up any recently-completed day the last run missed
@@ -154,6 +172,27 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
     });
   });
 
+  // Separate effect: switching this live must not restart the daily, startup or guard timers.
+  createEffect(() => {
+    const intervalMinutes = runningBuyMinutes();
+    if (!enabled() || !intervalMinutes) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      const nowMs = Date.now();
+      timer = setTimeout(tick, msUntilRunningBuyCheck(nowMs, intervalMinutes));
+      const cfg = untrack(config);
+      if (!shouldCheckRunningBuy(cfg, nowMs, ctx.flags.planInFlight, untrack(nextDailyRunAt))) return;
+      void runPlan(ctx, {
+        trigger: "running-buy",
+        waitForTomorrow: false,
+        gainGateSek: cfg.automatic_trading.opportunistic_replan_min_gain_sek ?? 5,
+        keepActiveWindows: true,
+      });
+    };
+    timer = setTimeout(tick, msUntilRunningBuyCheck(Date.now(), intervalMinutes));
+    onCleanup(() => clearTimeout(timer));
+  });
+
   return {
     autoTraderStatus: status,
     triggerPlanNow: () => runPlan(ctx, { trigger: "manual", waitForTomorrow: false }),
@@ -167,6 +206,7 @@ export function useAutoTrader({ configSignal }: { configSignal: Awaited<ReturnTy
  * frontend's "unblock" button.
  */
 async function clearTradingVetoes(ctx: TraderCtx): Promise<string> {
+  await ensureStateLoaded(ctx);
   const cleared = await withScheduleLock(ctx, async () => {
     const count = ctx.state.vetoes.length;
     if (count) {

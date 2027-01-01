@@ -594,9 +594,21 @@ export const CONFIG_SECTIONS: readonly ConfigSectionMeta[] = [
         { unit: "min" }
       ),
       f(
+        ["automatic_trading", "running_buy_replan_interval_minutes"],
+        "Replan while charging",
+        "0 turns off running buy changes and measured charging limits. Every 15–60 minutes (rounded up to a quarter hour), the planner checks during charging and can extend, shorten or move its own buys from the next quarter on. Shorter intervals respond sooner to a large house load but run the planner more often. Applies live.",
+        plannerKnobInput("running_buy_replan_interval_minutes")
+      ),
+      f(
+        ["automatic_trading", "observed_charge_limit_hours"],
+        "Assume reduced charging power for",
+        "While replanning during charging is enabled, assume the power left by the house load lasts this long. A longer estimate reserves more cheap quarters for a sustained load but can overestimate the need if it stops soon. 0 assumes full power. Applies from the next plan.",
+        plannerKnobInput("observed_charge_limit_hours")
+      ),
+      f(
         ["automatic_trading", "opportunistic_replan_min_gain_sek"],
         "Replan threshold",
-        "A replacement plan must beat the current one's projected revenue by this much to be applied.",
+        "A replacement plan must improve projected revenue by this much. When a running buy is at least 2 kWh behind plan, adding charging time without cutting other buys needs only a positive gain.",
         { unit: "SEK" }
       ),
       f(

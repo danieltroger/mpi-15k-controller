@@ -169,6 +169,10 @@ export type AutomaticTradingConfig = {
   guard_interval_minutes: number;
   /** How often to look for a *better* plan under live conditions (0 = off). The guard only shrinks; this can grow. */
   opportunistic_replan_interval_minutes: number;
+  /** While charging, reconsider the schedule from the next quarter on (0 = off, otherwise 15–60 min). */
+  running_buy_replan_interval_minutes: number;
+  /** How long to assume the observed grid charger headroom lasts (0 = assume full power). */
+  observed_charge_limit_hours: number;
   /** A replacement plan must beat the current one's projected revenue by this much to be applied */
   opportunistic_replan_min_gain_sek: number;
   /** Retry interval while waiting for tomorrow's prices to publish */

@@ -124,6 +124,8 @@ export const default_config: Config = {
     // breach projection runs) and a breach gets caught one slot sooner
     guard_interval_minutes: 15,
     opportunistic_replan_interval_minutes: 60,
+    running_buy_replan_interval_minutes: PLANNER_KNOB_BOUNDS.running_buy_replan_interval_minutes.defaultValue,
+    observed_charge_limit_hours: PLANNER_KNOB_BOUNDS.observed_charge_limit_hours.defaultValue,
     opportunistic_replan_min_gain_sek: 5,
     replan_retry_minutes: 15,
     fallback_house_load_watts: 550,

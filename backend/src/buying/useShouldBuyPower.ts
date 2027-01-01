@@ -105,7 +105,12 @@ export function useShouldBuyPower({
 
   useLogGridAmperageEvaluation({ maxBatteryChargingAmperage, chargingAmperageForBuying });
 
-  return { chargingAmperageForBuying, holdWindowInForce };
+  return {
+    chargingAmperageForBuying,
+    holdWindowInForce,
+    maxBatteryChargingAmperage,
+    chargingWindowWatts: () => scheduledBuy()?.chargingWatts ?? 0,
+  };
 }
 
 export function useLogGridAmperageEvaluation({

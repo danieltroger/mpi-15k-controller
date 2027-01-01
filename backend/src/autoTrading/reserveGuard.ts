@@ -124,6 +124,8 @@ export async function runGuard(ctx: TraderCtx) {
         // shed our future sells rather than keep selling into a projected breach. Owned buys are
         // kept: they only add energy, i.e. help the reserve.
         await withScheduleLock(ctx, async () => {
+          // A dashboard edit during the failed request must not be undone by restoring stale buys.
+          reconcileOwnership(ctx, untrack(ctx.config));
           const keep = activeOwnedEntries(ctx, Date.now());
           keep.buying = { ...ctx.state.owned_entries.buying };
           applyPlan(ctx, [], [], keep);

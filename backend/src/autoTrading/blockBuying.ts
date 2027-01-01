@@ -1,11 +1,12 @@
 /**
- * Pre-buying with a terminal value (called by buyAllocation.ts's preBuyAtCheapHours), in contiguous blocks:
- * blocks that avert the projected shortfall, then one stocking block for after the horizon. A block search
+ * Contiguous blocks for a running charge or a plan with a terminal value (preBuyAtCheapHours).
+ * First the energy budgeted by the previous plan, then any remaining shortfall and finally stock. A block search
  * (bestBuyBlock) tries the most promising starts first within a budget of simulations, so a plan stays within
  * a few milliseconds of one without the terminal value.
  */
 
-import { GRID_CHARGE_UP_TO_SOC_FRACTION, overlapsVeto, simulate } from "./simulate.ts";
+import { GRID_CHARGE_UP_TO_SOC_FRACTION, gridChargeWatts, overlapsVeto, simulate } from "./simulate.ts";
+import { committedChargeWh } from "./runningBuy.ts";
 import { SLOT_MS } from "./slotDuration.ts";
 import type { AllocationContext, PreBuyResult, SimResult, Slot } from "./planner.types.ts";
 
@@ -32,21 +33,30 @@ export function preBuyWithTerminalValue(
     return { result: current, acceptedBuy, stockingBuySlots: new Set(), stockedKwh: 0 };
   }
   const pass = { trialsLeft: PRE_BUY_PASS_TRIALS };
+  // Spend this allowance once, before looking for extra shortfalls or stock. The last quarter may
+  // straddle the target, but even a longer minimum window cannot subsidise another quarter.
+  const committedWh = committedChargeWh(context.input, context.slots, current);
+  while (committedWh > 0) {
+    const remainingWh = committedWh - (current.boughtWh - resultSoFar.boughtWh);
+    if (remainingWh < 1) break;
+    const block = searchBuyBlock(context, pass, current, { kind: "committed", remainingWh });
+    if (!block) break;
+    current = block.result;
+    acceptedBuy.push(...block.slotIndexes);
+  }
   if (current.shortfallImportWh > 500) {
     notes.push(
       `Projected unavoidable import of ${(current.shortfallImportWh / 1000).toFixed(1)} kWh — evaluating pre-buying at cheap hours`
     );
     while (current.shortfallImportWh > 500) {
-      const shortfallBeforeWh = current.shortfallImportWh;
-      const avertingBlock = searchBuyBlock(context, pass, current, trial =>
-        trial.shortfallImportWh < shortfallBeforeWh - 1 ? knobs.min_buy_saving_sek_per_kwh : undefined
-      );
+      const avertingBlock = searchBuyBlock(context, pass, current, { kind: "shortfall" });
       if (!avertingBlock) break;
       current = avertingBlock.result;
       acceptedBuy.push(...avertingBlock.slotIndexes);
     }
   }
-  const stockingBlock = searchBuyBlock(context, pass, current, () => knobs.terminal_value_min_saving_sek_per_kwh);
+  const stockingBlock =
+    context.valuation.endEnergySekPerKwh > 0 ? searchBuyBlock(context, pass, current, { kind: "stock" }) : undefined;
   if (!stockingBlock) return { result: current, acceptedBuy, stockingBuySlots: new Set(), stockedKwh: 0 };
   acceptedBuy.push(...stockingBlock.slotIndexes);
   return {
@@ -74,66 +84,103 @@ const BLOCK_SEARCH_TRIALS = 400;
  */
 const PRE_BUY_PASS_TRIALS = 12 * BLOCK_SEARCH_TRIALS;
 /**
- * At most about this many lengths are simulated per block start, so a low buy power takes coarser steps: every
- * quarter at 15 kW (a full fill is ~19), every hour at 3 kW. 12 lost more value in the fuzz than the budget does.
+ * The step for a full fill at the requested power: every quarter at 15 kW (a full fill is ~19), every
+ * hour at 3 kW. A temporary charge limit can add more lengths. A running end always uses single quarters.
  */
 const BLOCK_LENGTHS_PER_START = 24;
 
-/** One block search: the candidate schedule, and the simulations it has left */
-type BlockSearch = { context: AllocationContext; trialsLeft: number };
+type BuyPurpose = { kind: "committed"; remainingWh: number } | { kind: "shortfall" | "stock" };
+/** One block search: the candidate schedule, its margin and the simulations it has left. */
+type BlockSearch = { context: AllocationContext; trialsLeft: number; purpose: BuyPurpose };
 
 /** A block's footprint rules: in slots, at least a written window long and at most what fills an empty battery */
-type BlockShape = { minimumSlots: number; maximumSlots: number; lengthStep: number; free: boolean[] };
+type BlockShape = {
+  minimumSlots: number;
+  maximumSlots: number;
+  lengthStep: number;
+  free: boolean[];
+  continuation?: number;
+};
 
 /** bestBuyBlock with a budget of its own, drawn from what the pre-buy pass has left */
 function searchBuyBlock(
   context: AllocationContext,
   pass: { trialsLeft: number },
   resultSoFar: SimResult,
-  marginFor: (trial: SimResult) => number | undefined
+  purpose: BuyPurpose
 ): { result: SimResult; slotIndexes: number[] } | undefined {
   const budget = Math.min(BLOCK_SEARCH_TRIALS, pass.trialsLeft);
   if (budget <= 0) return undefined;
-  const search: BlockSearch = { context, trialsLeft: budget };
-  const block = bestBuyBlock(search, resultSoFar, marginFor);
+  const search: BlockSearch = { context, trialsLeft: budget, purpose };
+  const block = bestBuyBlock(search, resultSoFar);
   pass.trialsLeft -= budget - search.trialsLeft;
   return block;
 }
 
 /**
  * The contiguous block of free priced slots, bought at max_buy_power_watts and at least min_window_minutes
- * long, that adds the most value beyond a margin on every kWh it buys. marginFor gives that margin for a
- * block (SEK per kWh bought), or undefined when the block doesn't qualify. Within the search's simulation
+ * long, that adds the most value beyond the margin for its purpose. Within the search's simulation
  * budget: the most promising starts (cheapest first) are tried first, and the lengths tried per start are
  * capped (blockFromStart). Leaves the chosen block's power in context.buyW; undefined when no block
  * qualifies and pays.
  */
 function bestBuyBlock(
   search: BlockSearch,
-  resultSoFar: SimResult,
-  marginFor: (trial: SimResult) => number | undefined
+  resultSoFar: SimResult
 ): { result: SimResult; slotIndexes: number[] } | undefined {
   const { input, slots, sellW, buyW, valuation } = search.context;
   const knobs = input.knobs;
   const slotHours = SLOT_MS / 3_600_000;
-  // Longer than filling an empty battery at full buy power, a block can't buy any more
-  const maximumSlots =
+  // Add the charging time lost to the measured limit. At 3.4 kW for four hours a 15 kW
+  // setpoint needs about twelve extra quarters. The search budget still caps simulations.
+  const fullPowerSlots =
     Math.ceil(
       (GRID_CHARGE_UP_TO_SOC_FRACTION * input.capacityWh) /
         (knobs.max_buy_power_watts * knobs.charge_efficiency * slotHours)
     ) + 1;
+  const lostSlots = input.runningBuyReplanEnabled
+    ? slots.reduce(
+        (sum, slot) => sum + (1 - gridChargeWatts(slot, knobs.max_buy_power_watts) / knobs.max_buy_power_watts),
+        0
+      )
+    : 0;
+  const maximumSlots = fullPowerSlots + Math.ceil(lostSlots);
+  const continuation = continuationStart(search.context);
   const shape: BlockShape = {
     minimumSlots: Math.max(1, Math.ceil((knobs.min_window_minutes * 60_000) / SLOT_MS)),
     maximumSlots,
-    lengthStep: Math.max(1, Math.ceil(maximumSlots / BLOCK_LENGTHS_PER_START)),
+    // The limit should buy us more search range without coarsening full-power quarters after it expires.
+    lengthStep: Math.max(1, Math.ceil(fullPowerSlots / BLOCK_LENGTHS_PER_START)),
     free: slots.map((slot, slotIndex) => slotFreeForBlockBuy(search.context, slotIndex)),
+    continuation,
   };
+  let continuing: SimResult | undefined;
   let best: { startIndex: number; length: number; result: SimResult; netGainSek: number } | undefined;
   for (const startIndex of blockStartsByPromise(slots, shape)) {
     if (search.trialsLeft <= 0) break;
-    const candidate = blockFromStart(search, resultSoFar, marginFor, startIndex, shape);
+    const candidate = blockFromStart(search, resultSoFar, startIndex, shapeForStart(shape, startIndex));
     if (!candidate || candidate.netGainSek <= 0) continue;
-    // Ties go to the later block: it leaves the battery fuller for longer after the horizon
+    // The continuation was tried first. An extra stop/start of a heavy charge has a cost
+    // the simulation cannot see, so only interrupt it for a meaningful gain.
+    if (startIndex === continuation) continuing = candidate.result;
+    else if (continuation !== undefined) {
+      const minimumGain = Math.max(0, knobs.opportunistic_replan_min_gain_sek ?? 2);
+      if (candidate.netGainSek < minimumGain) continue;
+      if (continuing) {
+        // A later block at full power can be much larger than the profitable stretch before a
+        // price spike. Only compare the energy it would actually move. A second search can
+        // still buy the rest after the spike.
+        const movedShare = Math.min(
+          1,
+          (continuing.boughtWh - resultSoFar.boughtWh) / (candidate.result.boughtWh - resultSoFar.boughtWh)
+        );
+        const difference =
+          (candidate.result.revenueSek - resultSoFar.revenueSek) * movedShare -
+          (continuing.revenueSek - resultSoFar.revenueSek);
+        if (difference < minimumGain || difference <= 1e-8) continue;
+      }
+    }
+    // Ties between two new blocks go to the later one: it leaves the battery fuller for longer
     const better =
       !best ||
       candidate.netGainSek > best.netGainSek ||
@@ -142,7 +189,13 @@ function bestBuyBlock(
   }
   if (!best) return undefined;
   const { startIndex } = best;
-  const length = lengthWithoutFullBatteryEnd(search.context, best.result, startIndex, best.length, shape);
+  const length = lengthWithoutFullBatteryEnd(
+    search.context,
+    best.result,
+    startIndex,
+    best.length,
+    shapeForStart(shape, startIndex)
+  );
   const slotIndexes = Array.from({ length }, (_, offset) => startIndex + offset);
   for (const slotIndex of slotIndexes) buyW[slotIndex] = knobs.max_buy_power_watts;
   // A trimmed quarter bought nothing, but it held the baseline feed off: simulate the block as it is written
@@ -184,14 +237,19 @@ function lengthWithoutFullBatteryEnd(
 function blockFromStart(
   search: BlockSearch,
   resultSoFar: SimResult,
-  marginFor: (trial: SimResult) => number | undefined,
   startIndex: number,
   shape: BlockShape
 ): { length: number; result: SimResult; netGainSek: number } | undefined {
   const { input, slots, sellW, buyW, valuation, feasibleVsBase } = search.context;
+  const { purpose } = search;
+  const margin =
+    purpose.kind === "stock"
+      ? input.knobs.terminal_value_min_saving_sek_per_kwh
+      : input.knobs.min_buy_saving_sek_per_kwh;
   const runSlots = contiguousFreeSlots(slots, shape, startIndex);
   let best: { length: number; result: SimResult; netGainSek: number } | undefined;
   let previousBoughtWh = resultSoFar.boughtWh;
+  let previousRevenueSek = resultSoFar.revenueSek;
   let setUpToIndex = startIndex - 1;
   for (const blockSlots of blockLengths(shape, runSlots)) {
     if (search.trialsLeft <= 0) break;
@@ -201,17 +259,47 @@ function blockFromStart(
     search.trialsLeft--;
     const trial = simulate(input, slots, sellW, buyW, valuation);
     if (trial.boughtWh <= previousBoughtWh) break;
+    // Don't carry an expensive quarter on the back of a much cheaper stretch either side.
+    // The next search can resume after the price spike.
+    // Without a terminal value the first cheap quarters may themselves avert cheap imports.
+    // Keep searching until their block has reached the expensive shortfall it can displace.
+    if (
+      input.runningBuy &&
+      trial.revenueSek <= previousRevenueSek &&
+      (valuation.endEnergySekPerKwh > 0 || (best && best.netGainSek > 0))
+    )
+      break;
+    previousRevenueSek = trial.revenueSek;
     previousBoughtWh = trial.boughtWh;
-    const margin = feasibleVsBase(trial) ? marginFor(trial) : undefined;
-    if (margin === undefined) {
+    if (purpose.kind === "committed") {
+      const beforeLastWh = trial.boughtWh - resultSoFar.boughtWh - trial.boughtWhPerSlot[setUpToIndex];
+      if (beforeLastWh >= purpose.remainingWh - 1 || slots[setUpToIndex].endMs > input.committedBuy!.validUntilMs)
+        break;
+    }
+    if (
+      !feasibleVsBase(trial) ||
+      (purpose.kind === "shortfall" && !(trial.shortfallImportWh < resultSoFar.shortfallImportWh - 1))
+    ) {
       if (blockSlots === shape.minimumSlots) break;
       continue;
     }
-    // The gain beyond the margin on every kWh: a block whose average clears the margin could still carry
-    // quarters that don't, and those the cheapest-first loop would have turned down one by one
+    // Measure a block against the total required saving on the new kWh.
     const extraBoughtKwh = (trial.boughtWh - resultSoFar.boughtWh) / 1000;
     const netGainSek = trial.revenueSek - resultSoFar.revenueSek - margin * extraBoughtKwh;
-    if (!best || netGainSek > best.netGainSek) best = { length: blockSlots, result: trial, netGainSek };
+    // For energy already budgeted, the whole continuation must still clear its margin. Prefer
+    // keeping the last profitable quarter in that block over a separate top-up a few hours later.
+    const keepCharging = purpose.kind === "committed" && startIndex === shape.continuation && netGainSek > 0;
+    if (!best || netGainSek > best.netGainSek || keepCharging) best = { length: blockSlots, result: trial, netGainSek };
+    // After using the allowance a remaining shortfall can justify another block. Stop once
+    // covered so buying a tiny deficit doesn't discount a whole second fill.
+    if (
+      purpose.kind === "shortfall" &&
+      trial.shortfallImportWh <= 500 &&
+      input.runningBuyReplanEnabled &&
+      input.committedBuy &&
+      input.committedBuy.validUntilMs > input.nowMs
+    )
+      break;
   }
   for (let slotIndex = startIndex; slotIndex <= setUpToIndex; slotIndex++) buyW[slotIndex] = 0;
   return best;
@@ -232,6 +320,10 @@ function blockLengths(shape: BlockShape, runSlots: number): number[] {
 function blockStartsByPromise(slots: Slot[], shape: BlockShape): number[] {
   const starts: { startIndex: number; meanSpot: number }[] = [];
   for (let startIndex = 0; startIndex < slots.length; startIndex++) {
+    if (startIndex === shape.continuation) {
+      if (shape.free[startIndex]) starts.push({ startIndex, meanSpot: -Infinity });
+      continue;
+    }
     if (contiguousFreeSlots(slots, shape, startIndex) < shape.minimumSlots) continue;
     let spotSum = 0;
     for (let offset = 0; offset < shape.minimumSlots; offset++) spotSum += slots[startIndex + offset].spot!;
@@ -240,6 +332,22 @@ function blockStartsByPromise(slots: Slot[], shape: BlockShape): number[] {
   return starts
     .sort((cheaper, pricier) => cheaper.meanSpot - pricier.meanSpot || pricier.startIndex - cheaper.startIndex)
     .map(({ startIndex }) => startIndex);
+}
+
+/** One continuing chain, including quarters bought in earlier passes. Never bridge a missing price. */
+function continuationStart(context: AllocationContext): number | undefined {
+  const { input, slots, buyW } = context;
+  if (!input.runningBuy) return;
+  for (let index = 1; index < slots.length; index++) {
+    if (slots[index].startMs !== slots[index - 1].endMs) return;
+    if (!buyW[index]) return index;
+  }
+  return undefined;
+}
+
+/** Don't let the charge limit coarsen the running end or a minimum for new windows cut it short. */
+function shapeForStart(shape: BlockShape, startIndex: number): BlockShape {
+  return startIndex === shape.continuation ? { ...shape, minimumSlots: 1, lengthStep: 1 } : shape;
 }
 
 /**
@@ -264,6 +372,8 @@ function slotFreeForBlockBuy(context: AllocationContext, slotIndex: number): boo
     slot.spot !== undefined &&
     slot.fixedSellW === 0 &&
     slot.fixedBuyW === 0 &&
+    !slot.buyExtensionBlocked &&
+    gridChargeWatts(slot, input.knobs.max_buy_power_watts) > 0 &&
     sellW[slotIndex] === 0 &&
     buyW[slotIndex] === 0 &&
     !overlapsVeto(slot, input.buyVetoWindows)

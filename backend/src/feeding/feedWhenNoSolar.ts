@@ -245,7 +245,7 @@ export function feedWhenNoSolar({
       $usbValues.battery_discharge_to_feed_grid_when_solar_input_normal !== "disabled" ||
       $usbValues.battery_discharge_to_feed_grid_when_solar_input_loss !== "disabled"
   );
-  const { currentlyBuying } = useSetBuyingParameters({
+  const { currentlyBuying, buyStepDownStarted } = useSetBuyingParameters({
     chargingAmperageForBuying,
     idleConsumptionWatts,
     stillFeedingIn,
@@ -354,6 +354,7 @@ export function feedWhenNoSolar({
         $usbValues.battery_discharge_to_feed_grid_when_solar_input_normal
       )
   );
+  return { buyStepDownStarted };
 }
 
 /** The GPMP target: the force-feeding amount while feeding from the battery (or selling), else the solar-only cap */

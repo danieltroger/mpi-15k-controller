@@ -7,9 +7,11 @@
 
 import type { Config } from "../config/config.types.ts";
 import { logLog } from "../utilities/logging.ts";
-import type { AutoTraderState } from "./autoTraderState.ts";
+import { isHoldWindow } from "./plannerKnobBounds.ts";
+import { boundedTradingKnob } from "./plannerKnobs.ts";
+import { reconcileCommittedBuy, type AutoTraderState } from "./autoTraderState.ts";
 import { ENDED_ENTRY_RETENTION_MS, plannedWindowReasons, reasonsForOwnedEntries } from "./finishedWindows.ts";
-import type { PlannedWindow } from "./planner.types.ts";
+import type { PlannedWindow, PlannerInput } from "./planner.types.ts";
 import type { TraderCtx } from "./traderContext.ts";
 
 /** The parts of the trader context the ownership bookkeeping reads and writes */
@@ -57,11 +59,17 @@ export function reconcileOwnership(ctx: ScheduleOwnershipContext, cfg: Config, n
       }
     }
   }
+  const holdEnabled = cfg.automatic_trading.hold_enabled === true;
+  let chargeEdited = false;
   for (const [key, owned] of Object.entries(ctx.state.owned_entries.buying)) {
     const inConfig = cfg.scheduled_power_buying.schedule[key];
     if (inConfig && entriesEqual(inConfig, owned, "charging_power")) {
       next.buying[key] = owned;
-    } else if (!inConfig && +new Date(owned.end_time) > now) {
+      continue;
+    }
+    if (+new Date(owned.end_time) <= now) continue;
+    if (!isHoldWindow(Number(owned.charging_power), holdEnabled)) chargeEdited = true;
+    if (!inConfig) {
       if (scheduleOverlapsRange(userBuyEntries, +new Date(key), +new Date(owned.end_time))) {
         logLog("Auto trader: our buy window", key, "was reshaped by the user — theirs now, no veto");
       } else {
@@ -78,6 +86,16 @@ export function reconcileOwnership(ctx: ScheduleOwnershipContext, cfg: Config, n
   ctx.state.owned_entries = next;
   ctx.state.owned_window_reasons = reasonsForOwnedEntries(next, ctx.state.owned_window_reasons);
   ctx.state.vetoes = ctx.state.vetoes.filter(veto => +new Date(veto.end) > now);
+  reconcileCommittedBuy(
+    ctx.state,
+    now,
+    holdEnabled,
+    chargeEdited,
+    boundedTradingKnob(
+      "running_buy_replan_interval_minutes",
+      cfg.automatic_trading.running_buy_replan_interval_minutes
+    ) > 0
+  );
 }
 
 /**
@@ -205,6 +223,20 @@ export function activeOwnedEntries(ctx: ScheduleOwnershipContext, now: number): 
     selling: pickEntries(ctx.state.owned_entries.selling, isActive),
     buying: pickEntries(ctx.state.owned_entries.buying, isActive),
   };
+}
+
+/** Fresh runs replace everything except running charges when the end-of-charge protections apply. */
+export function runningForPlan(
+  ctx: ScheduleOwnershipContext,
+  input: PlannerInput,
+  keepActiveWindows: boolean
+): OwnedEntries {
+  const running = activeOwnedEntries(ctx, input.nowMs);
+  if (keepActiveWindows) return running;
+  const buying = input.runningBuyReplanEnabled
+    ? pickEntries(running.buying, (_, entry) => !isHoldWindow(entry.charging_power, input.knobs.hold_enabled))
+    : {};
+  return { selling: {}, buying };
 }
 
 /**

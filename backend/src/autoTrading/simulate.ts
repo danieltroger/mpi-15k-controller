@@ -60,6 +60,7 @@ export function simulate(
   let importWh = 0;
   let shortfallImportWh = 0;
   let boughtWh = 0;
+  const boughtWhPerSlot: number[] = new Array(slots.length).fill(0);
   const socAfterSlot: number[] = new Array(slots.length);
   const autoExportWPerSlot: number[] = new Array(slots.length).fill(0);
   const sellExportWhPerSlot: number[] = new Array(slots.length).fill(0);
@@ -143,11 +144,16 @@ export function simulate(
     const ratingHeadroomW = knobs.inverter_max_ac_output_watts - slot.houseW;
 
     if (buySetW > 0 && socWh < cap * GRID_CHARGE_UP_TO_SOC_FRACTION) {
+      gridChargeW = gridChargeWatts(slot, buySetW);
+    }
+    // At zero headroom we model no charge. The battery then serves the house below, so billing
+    // the house here as well would count its load twice.
+    if (gridChargeW > 0) {
       // AC charging: battery charges from grid, house is fed from grid too
-      gridChargeW = buySetW;
-      const chargeImportW = buySetW + slot.houseW + parasiticW - Math.min(slot.pvW, buySetW + slot.houseW + parasiticW);
+      const chargeImportW = Math.max(0, gridChargeW + slot.houseW + parasiticW - slot.pvW);
       slotImportWh += chargeImportW * slot.durationH;
-      boughtWh += buySetW * slot.durationH;
+      boughtWhPerSlot[i] = gridChargeW * slot.durationH;
+      boughtWh += boughtWhPerSlot[i];
       meterExtraImportW += extraImportWatts(chargeImportW, 1, "AC to DC", calibration);
     }
 
@@ -257,11 +263,19 @@ export function simulate(
     importWh,
     shortfallImportWh,
     boughtWh,
+    boughtWhPerSlot,
     socAfterSlot,
     autoExportWPerSlot,
     endEnergyValueSek,
     offGridHours,
   };
+}
+
+/** Ordinary house loads leave ~14.5 kW of a 15 kW buy, where the full-power estimate already fits
+ * measured energy. Only a sustained reduction below 85% of this window's request changes the model. */
+export function gridChargeWatts(slot: Slot, requestedWatts: number): number {
+  const limit = slot.gridChargeLimitW;
+  return limit !== undefined && limit < 0.85 * requestedWatts ? Math.max(0, limit) : requestedWatts;
 }
 
 /**

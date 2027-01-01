@@ -3,6 +3,8 @@ import path from "path";
 import process from "process";
 import { errorLog } from "../utilities/logging.ts";
 import { lastPlanReasons, reasonsForOwnedEntries } from "./finishedWindows.ts";
+import { isHoldWindow } from "./plannerKnobBounds.ts";
+import { SLOT_MS } from "./slotDuration.ts";
 import type { AutoTraderState } from "./autoTraderState.types.ts";
 
 export type {
@@ -57,6 +59,75 @@ export function stateFromParsedFile(parsed: Partial<AutoTraderState>): AutoTrade
     state.owned_window_reasons = reasonsForOwnedEntries(state.owned_entries, lastPlanReasons(state.last_plan));
   }
   return state;
+}
+
+/**
+ * Reconcile before using or seeding the target. An old re-plan may have kept a running buy without
+ * listing it in last_plan.windows, so use the end of the last charge we still own, looking up SOC
+ * *after* the corresponding slot. Never infer a target from the user's schedule or a hold.
+ */
+export function reconcileCommittedBuy(
+  state: AutoTraderState,
+  nowMs: number,
+  holdEnabled: boolean,
+  chargeEdited: boolean,
+  enabled: boolean
+) {
+  if (state.committed_buy === null || (!enabled && !state.committed_buy)) return;
+  if (chargeEdited || vetoCoversCharge(state, holdEnabled)) {
+    state.committed_buy = null;
+    return;
+  }
+  if (state.committed_buy) {
+    const { targetSocPercent, validUntilMs } = state.committed_buy;
+    if (!validTarget(targetSocPercent) || !(Number.isFinite(validUntilMs) && validUntilMs > nowMs)) {
+      state.committed_buy = null;
+    }
+    return;
+  }
+  const lastPlan = state.last_plan;
+  if (!lastPlan?.soc_series) return;
+  const validUntilMs = Date.parse(lastPlan.horizon_end);
+  if (!(validUntilMs > nowMs)) return;
+  const owned = state.owned_entries.buying;
+  // A reshape already reconciled by an older controller (no veto) must not resurrect the old allowance.
+  for (const window of lastPlan.windows) {
+    if (window.kind !== "buy" || window.hold || Date.parse(window.end) <= nowMs) continue;
+    const entry = owned[window.start];
+    if (!entry || entry.end_time !== window.end || Number(entry.charging_power) !== window.watts) {
+      state.committed_buy = null;
+      return;
+    }
+  }
+  let lastEndMs = 0;
+  for (const entry of Object.values(owned)) {
+    const watts = Number(entry.charging_power);
+    if (watts > 0 && !isHoldWindow(watts, holdEnabled)) lastEndMs = Math.max(lastEndMs, Date.parse(entry.end_time));
+  }
+  if (!(lastEndMs > nowMs && lastEndMs <= validUntilMs)) return;
+  const targetSocPercent = lastPlan.soc_series.find(point => point.startMs + SLOT_MS === lastEndMs)?.socPercent;
+  if (targetSocPercent !== undefined && validTarget(targetSocPercent)) {
+    state.committed_buy = { targetSocPercent, validUntilMs };
+  }
+}
+
+/** Holds use the same schedule and veto kind, but deleting one doesn't cancel an unrelated charge. */
+export function vetoCoversCharge(state: AutoTraderState, holdEnabled: boolean) {
+  return state.vetoes.some(
+    veto =>
+      veto.kind === "buy" &&
+      Object.entries(state.owned_entries.buying).some(
+        ([start, entry]) =>
+          Number(entry.charging_power) > 0 &&
+          !isHoldWindow(Number(entry.charging_power), holdEnabled) &&
+          Date.parse(start) < Date.parse(veto.end) &&
+          Date.parse(entry.end_time) > Date.parse(veto.start)
+      )
+  );
+}
+
+function validTarget(targetSocPercent: number) {
+  return Number.isFinite(targetSocPercent) && targetSocPercent >= 0 && targetSocPercent <= 100;
 }
 
 function stateFilePath() {

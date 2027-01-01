@@ -4,15 +4,23 @@
  * retrying wrapper the daily and startup runs go through.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { untrack } from "solid-js";
 import { errorLog, logLog } from "../utilities/logging.ts";
 import { wait } from "../vendor/depictUtilishared.ts";
 import { fetchPrices, type FetchedPrices } from "./priceService.ts";
-import { type AutoTraderState, saveAutoTraderState } from "./autoTraderState.ts";
+import { saveAutoTraderState } from "./autoTraderState.ts";
 import { captureForecastLog } from "./tradingPerformance.ts";
-import { projectWithFixedWindows } from "./planner.ts";
-import { activeOwnedEntries, applyPlan, reconcileOwnership } from "./scheduleOwnership.ts";
-import { buildPlannerInput, withOwnedWindowsFixed } from "./plannerInputs.ts";
+import { runningBuyNotes } from "./runningBuy.ts";
+import {
+  evaluateReplan,
+  hasScheduledCharge,
+  planningCommitment,
+  recordCommitment,
+  runningBuyWriteRisk,
+} from "./runningBuyRuntime.ts";
+import { runningForPlan, applyPlan, reconcileOwnership } from "./scheduleOwnership.ts";
+import { buildPlannerInput } from "./plannerInputs.ts";
 import { replanAroundRunningWindows } from "./replanAroundRunningWindows.ts";
 import { plannerKnobsFromConfig } from "./plannerKnobs.ts";
 import { expectedSpotForPlan } from "./expectedSpot.ts";
@@ -29,8 +37,8 @@ type RunPlanOptions = {
    */
   gainGateSek?: number;
   /**
-   * Treat currently-executing owned windows as fixed so an in-progress trade is never interrupted; a running
-   * hold only through the current quarter, re-planned after it (replanAroundRunningWindows.ts)
+   * A re-plan keeps active sell windows and inherits the current charge budget. A fresh plan
+   * replaces both. A running charge always keeps its key when running checks are on.
    */
   keepActiveWindows?: boolean;
   /** Plan with these prices instead of fetching (the guard passes its own, possibly cached, fetch) */
@@ -38,7 +46,7 @@ type RunPlanOptions = {
 };
 
 export async function runPlan(ctx: TraderCtx, options: RunPlanOptions): Promise<string> {
-  const { trigger, waitForTomorrow, gainGateSek, keepActiveWindows } = options;
+  const { trigger, waitForTomorrow, gainGateSek, keepActiveWindows = false } = options;
   if (ctx.flags.planInFlight) return "plan already in progress";
   ctx.flags.planInFlight = true;
   try {
@@ -80,34 +88,63 @@ export async function runPlan(ctx: TraderCtx, options: RunPlanOptions): Promise<
     const summary = await withScheduleLock(ctx, async () => {
       // Re-read inside the lock: another plan/guard may have written config while we awaited above
       const freshCfg = untrack(ctx.config);
+      const previousCommitment = ctx.state.committed_buy;
       reconcileOwnership(ctx, freshCfg);
-
-      // A window that is running right now must not be rewritten mid-sell — plan around it and keep it
-      // (opportunistic and guard replans; a full plan may reshape everything). A running hold is kept only
-      // through the current quarter and re-planned after it.
-      const running: AutoTraderState["owned_entries"] = keepActiveWindows
-        ? activeOwnedEntries(ctx, Date.now())
-        : { selling: {}, buying: {} };
-      const { input, result, keepOwned } = replanAroundRunningWindows(
-        await buildPlannerInput(ctx, freshCfg, prices, plannedSoc, expectedSpot),
-        running
-      );
-
-      if (gainGateSek !== undefined) {
-        // What would the windows currently in the config earn under the same live conditions?
-        const existing = projectWithFixedWindows(withOwnedWindowsFixed(input, ctx.state.owned_entries));
-        // The value the planner maximises: cash plus, with a terminal value, the energy left at plan end
-        const gain =
-          result.projection.estimatedRevenueSek +
-          (result.projection.endEnergyValueSek ?? 0) -
-          (existing.revenueSek + existing.endEnergyValueSek);
-        if (gain < gainGateSek) {
-          return `kept existing plan — replacement would gain ${gain.toFixed(1)} SEK (< ${gainGateSek})`;
-        }
-        logLog(`Auto trader: opportunistic replan beats current windows by ${gain.toFixed(1)} SEK — applying`);
+      const base = await buildPlannerInput(ctx, freshCfg, prices, plannedSoc, expectedSpot);
+      // The lock serializes trader writes. The owner can still edit the schedule via the dashboard
+      // while forecasts are being fetched, including deleting the very entry we would lengthen.
+      const current = untrack(ctx.config);
+      if (ctx.flags.aborted) return "aborted";
+      const changedWhileWaiting =
+        current.automatic_trading.running_buy_replan_interval_minutes !==
+          freshCfg.automatic_trading.running_buy_replan_interval_minutes ||
+        (base.runningBuyReplanEnabled &&
+          (!isDeepStrictEqual(current.scheduled_power_buying.schedule, freshCfg.scheduled_power_buying.schedule) ||
+            !isDeepStrictEqual(current.scheduled_power_selling.schedule, freshCfg.scheduled_power_selling.schedule)));
+      if (changedWhileWaiting) {
+        reconcileOwnership(ctx, current);
+        await saveAutoTraderState(ctx.state);
+        return "kept existing plan — settings or schedule changed while planning";
       }
-
+      if (
+        trigger === "running-buy" &&
+        (!base.runningBuyReplanEnabled || base.runningBuyObservationPending || !hasScheduledCharge(current, base.nowMs))
+      ) {
+        if (previousCommitment !== ctx.state.committed_buy) await saveAutoTraderState(ctx.state);
+        return base.runningBuyObservationPending
+          ? "kept existing plan — waiting for a fresh charge limit"
+          : "kept existing plan — running buy check no longer applies";
+      }
+      const running = runningForPlan(ctx, base, keepActiveWindows);
+      base.committedBuy = planningCommitment(ctx.state, freshCfg, base, keepActiveWindows);
+      const { input, result, keepOwned } = replanAroundRunningWindows(base, running);
+      const candidate = {
+        input: base,
+        owned: ctx.state.owned_entries,
+        result,
+        keepOwned,
+        nowMs: Date.now(),
+        buyStepDownStarted: base.runningBuyReplanEnabled && untrack(() => ctx.buyStepDownStarted?.()),
+      };
+      const gate = gainGateSek === undefined ? undefined : evaluateReplan({ ...candidate, gainGateSek });
+      const keepReason = gate ? (gate.apply ? undefined : gate.reason) : runningBuyWriteRisk(candidate);
+      const chargeNotes: string[] = [];
+      runningBuyNotes(input, result.buys, chargeNotes);
+      if (gate && input.committedBuy) {
+        const missing = `~${gate.missingKwh.toFixed(1)} kWh were missing at the end of scheduled charging`;
+        result.notes.push(missing);
+        chargeNotes.push(missing);
+      }
+      if (keepReason) {
+        if (previousCommitment !== ctx.state.committed_buy) await saveAutoTraderState(ctx.state);
+        if (input.observedChargeLimit) logLog("Auto trader:", chargeNotes[0]);
+        return `kept existing plan — ${keepReason}`;
+      }
+      if (gate)
+        logLog(`Auto trader: ${trigger} replan beats current windows by ${gate.gainSek.toFixed(2)} SEK — applying`);
+      for (const note of chargeNotes) logLog("Auto trader:", note);
       applyPlan(ctx, result.sells, result.buys, keepOwned);
+      recordCommitment(ctx.state, input, result, keepActiveWindows);
 
       ctx.state.last_plan = {
         generated_at: new Date().toISOString(),

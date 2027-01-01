@@ -1,0 +1,129 @@
+/** A capped buy and a smaller requested buy must have identical physical and financial effects. */
+import { DEFAULT_METER_CALIBRATION } from "../grid/meterCalibrationBounds.ts";
+import { allocateArbitragePairs, preBuyAtCheapHours } from "./buyAllocation.ts";
+import { buildSlots, generatePlan, SLOT_MS } from "./planner.ts";
+import type { AllocationContext, PlannerInput } from "./planner.types.ts";
+import {
+  baseKnobs,
+  check,
+  finishSelftest,
+  HOUR_MS,
+  mkPrices,
+  testDayStartMs,
+  withTerminalValue,
+} from "./plannerSelftestFixtures.ts";
+import { gridChargeWatts, simulate } from "./simulate.ts";
+
+const valuation = { tailSpot: 1, endEnergySekPerKwh: 0 };
+const input: PlannerInput = {
+  nowMs: testDayStartMs + 10 * 60_000,
+  prices: mkPrices(1, () => 0.1),
+  solarWattsAt: () => 0,
+  houseLoadWattsAt: () => 500,
+  parasiticWatts: 100,
+  capacityWh: 65_000,
+  socPercent: 20,
+  constraintTailHours: 0,
+  fixedBuys: [],
+  fixedSells: [],
+  sellVetoWindows: [],
+  buyVetoWindows: [],
+  knobs: { ...baseKnobs, max_buy_power_watts: 15000, meter_calibration: DEFAULT_METER_CALIBRATION },
+  runningBuyReplanEnabled: true,
+  observedChargeLimit: { watts: 3400, untilMs: testDayStartMs + 2 * SLOT_MS },
+};
+const fixed = { startMs: testDayStartMs, endMs: testDayStartMs + SLOT_MS, watts: 15000 };
+const withFixed = { ...input, fixedBuys: [fixed] };
+const capped = simulate(withFixed, buildSlots(withFixed), [0, 0, 0, 0], [0, 15000, 15000, 0], valuation);
+const noLimit = { ...input, observedChargeLimit: undefined };
+const reference = simulate(noLimit, buildSlots(noLimit), [0, 0, 0, 0], [3400, 3400, 15000, 0], valuation);
+check(
+  "fixed partial quarter and planned full quarter share the cap until expiry",
+  capped.boughtWhPerSlot[0] === 3400 / 12 &&
+    capped.boughtWhPerSlot.slice(1).join() === "850,3750,0" &&
+    capped.boughtWh === reference.boughtWh
+);
+check(
+  "charge limit feeds through to grid import, meter correction and SOC",
+  capped.importWh === reference.importWh &&
+    capped.revenueSek === reference.revenueSek &&
+    capped.socAfterSlot.join() === reference.socAfterSlot.join()
+);
+const disabled = { ...withFixed, runningBuyReplanEnabled: false };
+const fullPower = simulate(disabled, buildSlots(disabled), [0, 0, 0, 0], [0, 15000, 15000, 0], valuation);
+check("when disabled, even a supplied measurement has no effect", fullPower.boughtWh === 8750);
+const slot = buildSlots(input)[0];
+check(
+  "the dead band is relative to each window and excludes exactly 85%",
+  gridChargeWatts(slot, 4000) === 4000 &&
+    gridChargeWatts(slot, 4001) === 3400 &&
+    gridChargeWatts(slot, 1500) === 1500 &&
+    gridChargeWatts({ ...slot, gridChargeLimitW: 14500 }, 15000) === 15000
+);
+const zero = simulate(input, [{ ...slot, gridChargeLimitW: 0 }], [0], [15000], valuation);
+check(
+  "zero headroom counts the house only once",
+  zero.boughtWh === 0 &&
+    zero.importWh === 0 &&
+    Math.abs(zero.endSocWh - (13000 - 50 / input.knobs.discharge_efficiency)) < 0.001
+);
+const plan = generatePlan(withTerminalValue(input, 3));
+check(
+  "a planned window keeps the high setpoint but reports the kWh it will buy",
+  plan.buys.length === 1 &&
+    plan.buys[0].watts === 15000 &&
+    Math.abs(plan.buys[0].expectedKwh - (3.4 / 3 + 7.5)) < 0.001,
+  JSON.stringify(plan.buys)
+);
+
+// 5 × 850 Wh × round trip just covers a 3.75 kWh sale. With two quarters at nominal
+// power the old grouping can't get enough energy past a binding reserve.
+const arbitrage = allocation({
+  ...input,
+  nowMs: testDayStartMs,
+  prices: mkPrices(2, hour => (hour === 1.75 ? 6 : 0)),
+  observedChargeLimit: { watts: 3400, untilMs: testDayStartMs + 2 * HOUR_MS },
+  houseLoadWattsAt: () => 0,
+  parasiticWatts: 0,
+  knobs: { ...input.knobs, baseline_feed_watts: 0, allow_arbitrage_buying: true },
+});
+arbitrage.slots[0].buyExtensionBlocked = true;
+arbitrage.slots[1].gridChargeLimitW = 0;
+const buys: number[] = [];
+const sells: number[] = [];
+const paired = allocateArbitragePairs(arbitrage, baseline(arbitrage), sells, buys, []);
+check(
+  "arbitrage buys enough capped quarters, skipping protected and powerless ones",
+  buys.join() === "2,3,4,5,6" && sells.join() === "7" && paired.result.boughtWh === 4250
+);
+
+// A negative price rewards every extra kWh, even in a user's small window.
+const greedy = allocation({
+  ...input,
+  nowMs: testDayStartMs,
+  prices: mkPrices(1, () => -3),
+  fixedBuys: [{ ...fixed, watts: 2500 }],
+});
+greedy.slots[1].buyExtensionBlocked = true;
+const preBuy = preBuyAtCheapHours(greedy, baseline(greedy), []);
+check(
+  "without a terminal value, protect a user window and a blocked continuation",
+  preBuy.acceptedBuy.join() === "2,3"
+);
+finishSelftest();
+
+function allocation(input: PlannerInput): AllocationContext {
+  const slots = buildSlots(input);
+  return {
+    input,
+    slots,
+    valuation,
+    sellW: slots.map(() => 0),
+    buyW: slots.map(() => 0),
+    feasibleVsBase: result => result.violationWh <= 1,
+  };
+}
+
+function baseline(context: AllocationContext) {
+  return simulate(context.input, context.slots, context.sellW, context.buyW, context.valuation);
+}

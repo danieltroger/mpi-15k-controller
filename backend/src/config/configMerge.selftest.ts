@@ -9,6 +9,7 @@
  */
 import { default_config, mergeWithDefaults } from "./config.ts";
 import { applyConfigPatch } from "./configPatch.ts";
+import { effectivePlannerKnob } from "../autoTrading/plannerKnobBounds.ts";
 import type { AlertingConfig, Config } from "./config.types.ts";
 
 /** What config.json files written before #56 still carry under alerting */
@@ -59,6 +60,46 @@ check(
   partialString.automatic_trading.solar_model.string2.tilt_degrees === 40 &&
     partialString.automatic_trading.solar_model.string2.nameplate_kwp === 6.16
 );
+
+// ——— automatic_trading stored before the running-buy settings ———
+{
+  const { running_buy_replan_interval_minutes, observed_charge_limit_hours, ...legacyTrading } =
+    default_config.automatic_trading;
+  const healed = mergeWithDefaults({ automatic_trading: legacyTrading } as Partial<Config>);
+  check(
+    "running buy: an older config stays off with a four-hour estimate when enabled",
+    healed.automatic_trading.running_buy_replan_interval_minutes === 0 &&
+      healed.automatic_trading.observed_charge_limit_hours === 4
+  );
+  const patch = applyConfigPatch(healed, {
+    path: ["automatic_trading", "running_buy_replan_interval_minutes"],
+    op: "set",
+    value: 15,
+  });
+  check(
+    "running buy: the live patch enables checks and keeps other settings",
+    "patched" in patch &&
+      mergeWithDefaults(patch.patched).automatic_trading.running_buy_replan_interval_minutes === 15 &&
+      patch.patched.automatic_trading.observed_charge_limit_hours === observed_charge_limit_hours
+  );
+  for (const [setting, configured, expected] of [
+    ["running_buy_replan_interval_minutes", 0, running_buy_replan_interval_minutes],
+    ["running_buy_replan_interval_minutes", 12, 15],
+    ["running_buy_replan_interval_minutes", 30, 30],
+    ["running_buy_replan_interval_minutes", 90, 60],
+    ["running_buy_replan_interval_minutes", -1, 0],
+    ["running_buy_replan_interval_minutes", "15", 0],
+    ["observed_charge_limit_hours", 0, 0],
+    ["observed_charge_limit_hours", 99, 12],
+    ["observed_charge_limit_hours", NaN, 4],
+  ] as const) {
+    const bounded = effectivePlannerKnob(setting, configured);
+    check(
+      `running buy: ${setting} ${configured} → ${expected}`,
+      bounded.value === expected && !!bounded.correction === (configured !== expected)
+    );
+  }
+}
 
 // ——— automatic_trading stored before the terminal value ———
 const {
