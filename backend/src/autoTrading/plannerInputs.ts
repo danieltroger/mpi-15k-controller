@@ -14,7 +14,7 @@ import { fetchSolarForecast } from "./solarForecast.ts";
 import { solarForecastEndForRefill } from "./solarRefillForecast.ts";
 import { fetchConsumptionForecast } from "./consumptionForecast.ts";
 import { fetchElpatronForecast } from "./elpatronForecast.ts";
-import { plannerKnobsFromConfig } from "./plannerKnobs.ts";
+import { boundedTradingKnob, plannerKnobsFromConfig } from "./plannerKnobs.ts";
 import { sellScheduleWindows } from "./sellScheduleWindows.ts";
 import { freshMeasuredFeedInW, MEASURED_FEED_IN_MAX_AGE_MS } from "./measuredFeedIn.ts";
 import { entriesEqual, ownedEntriesNotEnded } from "./scheduleOwnership.ts";
@@ -27,7 +27,10 @@ import type { TraderCtx } from "./traderContext.ts";
  * The parts of the trader context planner-input assembly reads (and flags.measuredFeedInStale and
  * flags.solarForecastTooOldForRefill, which it writes)
  */
-export type PlannerInputContext = Pick<TraderCtx, "gridPowerReading" | "influxClient" | "state" | "flags">;
+export type PlannerInputContext = Pick<
+  TraderCtx,
+  "gridPowerReading" | "clampedSocAh" | "observedCharge" | "buyStepDownStarted" | "influxClient" | "state" | "flags"
+>;
 
 /**
  * expectedSpot comes from the caller (expectedSpotForPlan): runPlan estimates it before taking the schedule
@@ -42,12 +45,8 @@ export async function buildPlannerInput(
   expectedSpot: ExpectedSpotEstimate | undefined
 ): Promise<PlannerInput> {
   const tradingConfig = cfg.automatic_trading;
-  const nowMs = Date.now();
-  // Sampled together with nowMs: a sell window running now starts the simulation where the inverter
-  // measurably is, not where replaying the schedule puts it (runningFeedAtNow)
-  const gridPowerReading = untrack(ctx.gridPowerReading);
-  const measuredFeedInW = freshMeasuredFeedInW(gridPowerReading, nowMs);
-  logMeasuredFeedInFreshnessChange(ctx.flags, measuredFeedInW, gridPowerReading);
+  const startedAtMs = Date.now();
+  const initialGridReading = untrack(ctx.gridPowerReading);
   const solar = await fetchSolarForecast(tradingConfig, ctx.influxClient());
   // The water heater element is our own scheduled load, not a forecastable one: model it forward
   // and strip its share out of the learned baseline so it isn't counted twice
@@ -55,17 +54,36 @@ export async function buildPlannerInput(
     elpatronConfig: cfg.elpatron_switching,
     influxClient: ctx.influxClient(),
     solarWattsAt: solar.wattsAt,
-    nowMs,
+    nowMs: startedAtMs,
   });
   const consumption = await fetchConsumptionForecast(
     ctx.influxClient(),
     tradingConfig.fallback_house_load_watts,
     cfg.elpatron_switching
   );
+  // Forecast requests can take minutes. For running buys sample the clock, SOC and power only
+  // once the waits are over, so stale readings drop out and the current quarter is still current.
+  const checkRunningBuy =
+    boundedTradingKnob("running_buy_replan_interval_minutes", tradingConfig.running_buy_replan_interval_minutes) > 0;
+  const nowMs = checkRunningBuy ? Date.now() : startedAtMs;
+  const observed = checkRunningBuy ? untrack(() => ctx.observedCharge?.(nowMs)) : undefined;
+  const gridPowerReading = checkRunningBuy ? untrack(ctx.gridPowerReading) : initialGridReading;
+  const measuredFeedInW = freshMeasuredFeedInW(gridPowerReading, nowMs);
+  logMeasuredFeedInFreshnessChange(ctx.flags, measuredFeedInW, gridPowerReading);
   const { sells, buys } = userWindows(ctx, cfg);
   const knobs = plannerKnobsFromConfig(cfg);
   return {
     nowMs,
+    ...(checkRunningBuy
+      ? {
+          runningBuyReplanEnabled: true,
+          runningBuyStepDownStarted: untrack(() => ctx.buyStepDownStarted?.()),
+          runningBuyObservationPending:
+            !observed?.observedChargeLimit &&
+            boundedTradingKnob("observed_charge_limit_hours", tradingConfig.observed_charge_limit_hours) > 0,
+          ...observed,
+        }
+      : {}),
     prices: prices.slots,
     solarWattsAt: solar.wattsAt,
     solarAverageWattsBetween: solar.averageWattsBetween,
@@ -75,7 +93,7 @@ export async function buildPlannerInput(
     // Idle draw and usable capacity now come from the Ah ledger's online-tracked drain/capacity (the Wh
     // fitter's persisted capacity/parasitic state is gone): inverterIdleWatts = drain_a × v_discharge, capacityWh = capacity_ah × v_discharge.
     parasiticWatts: inverterIdleWatts(cfg),
-    socPercent: soc,
+    socPercent: checkRunningBuy ? untrack(ctx.clampedSocAh) ?? soc : soc,
     capacityWh: packCapacityWh(cfg),
     constraintTailHours: tradingConfig.constraint_tail_hours,
     fixedSells: sells,

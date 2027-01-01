@@ -21,6 +21,8 @@ export type BoundedPlannerKnobName = keyof Pick<
   | "terminal_value_solar_lookahead_hours"
   | "terminal_value_solar_forecast_max_age_hours"
   | "grid_off_saving_watts"
+  | "running_buy_replan_interval_minutes"
+  | "observed_charge_limit_hours"
   | HoldKnobName
 >;
 
@@ -65,6 +67,10 @@ export function isHoldWindow(watts: number, holdEnabled: boolean): boolean {
 }
 
 export const PLANNER_KNOB_BOUNDS = {
+  // Off by default. Checking more often than one price quarter cannot move the next decision any earlier.
+  running_buy_replan_interval_minutes: { defaultValue: 0, min: 0, max: 60, unit: "min", step: 15 },
+  // A car can take most of the fuse headroom for several hours. Past half a day a load seen now tells us little.
+  observed_charge_limit_hours: { defaultValue: 4, min: 0, max: 12, unit: "h", step: 0.25 },
   // A leftover budget the greedy can't fit at full power is sold at the largest power that still keeps the
   // reserve floor (sellAllocation.ts). 1.5 kW for 15 min is ~0.37 kWh, under 1 SEK even at a 2.5 SEK peak: around the
   // min-gain bar, so anything smaller is crumbs that still cost a setpoint write and a ramp. The 500 W floor stays
@@ -212,5 +218,9 @@ export function effectivePlannerKnob(
   knobName: BoundedPlannerKnobName,
   configuredValue: unknown
 ): { value: number; correction: string | undefined } {
-  return effectiveBoundedNumber(PLANNER_KNOB_BOUNDS[knobName], configuredValue);
+  const bounds = PLANNER_KNOB_BOUNDS[knobName];
+  if (knobName === "running_buy_replan_interval_minutes" && configuredValue !== 0) {
+    return effectiveBoundedNumber({ ...bounds, min: 15 }, configuredValue);
+  }
+  return effectiveBoundedNumber(bounds, configuredValue);
 }

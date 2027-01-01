@@ -43,7 +43,8 @@ export function mergeAcceptedSlots(
   accepted: number[],
   wattsBySlot: number[],
   kind: "sell" | "buy",
-  min_window_minutes: number
+  min_window_minutes: number,
+  continuesRunningBuy = false
 ): {
   windows: MergedWindow[];
   droppedShort: number;
@@ -62,7 +63,7 @@ export function mergeAcceptedSlots(
   let droppedShort = 0;
   for (const chain of chains) {
     const chainMinutes = (slots[chain[chain.length - 1]].endMs - slots[chain[0]].startMs) / 60000;
-    if (chainMinutes < min_window_minutes) {
+    if (chainMinutes < min_window_minutes && !(continuesRunningBuy && chain[0] === 0)) {
       droppedShort++;
       continue;
     }
@@ -99,21 +100,24 @@ export function toPlanned(mergedWindow: MergedWindow, packaging: PackagingContex
   // gives up ~1.25 kWh to it), the house-load cap and the runtime SOC cutoff included. Target power ×
   // duration claimed ~2 kWh for a 7-min current-slot window the sim credited 0.68 kWh. The windows
   // thereby add up to the projection's plannedSellKwh (with any fixed windows' export).
+  // Holds report their own grid draw separately. A charge uses what the simulation actually
+  // bought, including partial quarters, power limits and the full-battery cutoff.
+  const isHold =
+    mergedWindow.kind === "buy" && mergedWindow.slotIndexes.every(slotIndex => packaging.holdSlots.has(slotIndex));
   const expectedKwh =
     mergedWindow.kind === "sell"
       ? mergedWindow.slotIndexes.reduce((sum, slotIndex) => sum + finalResult.sellExportWhPerSlot[slotIndex], 0) / 1000
-      : mergedWindow.slotIndexes.reduce(
-          (sum, slotIndex) => sum + (mergedWindow.watts * slots[slotIndex].durationH) / 1000,
-          0
-        );
+      : input.runningBuyReplanEnabled && !isHold
+        ? mergedWindow.slotIndexes.reduce((sum, slotIndex) => sum + finalResult.boughtWhPerSlot[slotIndex], 0) / 1000
+        : mergedWindow.slotIndexes.reduce(
+            (sum, slotIndex) => sum + (mergedWindow.watts * slots[slotIndex].durationH) / 1000,
+            0
+          );
   const isArbitrage =
     mergedWindow.kind === "buy" && mergedWindow.slotIndexes.some(slotIndex => arbitrageBuySlots.has(slotIndex));
   // A merged window can hold both kinds of pre-buy: it only reads as stocking up when nothing in it averts an import
   const isStockingUp =
     mergedWindow.kind === "buy" && mergedWindow.slotIndexes.every(slotIndex => stockingBuySlots.has(slotIndex));
-  // Holds are merged apart from the buys (planner.ts), so a window is all holds or none
-  const isHold =
-    mergedWindow.kind === "buy" && mergedWindow.slotIndexes.every(slotIndex => packaging.holdSlots.has(slotIndex));
   const approximateKwh = formatApproximateKwh(expectedKwh);
   const reason =
     mergedWindow.kind === "sell"
@@ -124,7 +128,9 @@ export function toPlanned(mergedWindow: MergedWindow, packaging: PackagingContex
           ? `arbitrage: buying ~${approximateKwh} kWh at ${avgSpot.toFixed(2)} SEK/kWh (P${percentileOf(avgSpot, spotsAll)}) to re-sell at the later price peak`
           : isStockingUp
             ? `cheap spot avg ${avgSpot.toFixed(2)} SEK/kWh (P${percentileOf(avgSpot, spotsAll)}), stocking up ~${approximateKwh} kWh for after the horizon`
-            : `cheap spot avg ${avgSpot.toFixed(2)} SEK/kWh (P${percentileOf(avgSpot, spotsAll)}), pre-buying ~${approximateKwh} kWh to avoid pricier unavoidable import`;
+            : input.runningBuy && firstSlotIndex === 0
+              ? `running buy: ~${approximateKwh} kWh remaining at ${avgSpot.toFixed(2)} SEK/kWh average spot`
+              : `cheap spot avg ${avgSpot.toFixed(2)} SEK/kWh (P${percentileOf(avgSpot, spotsAll)}), pre-buying ~${approximateKwh} kWh to avoid pricier unavoidable import`;
   return {
     startMs:
       mergedWindow.kind === "sell"
@@ -184,13 +190,12 @@ function sellWindowStartMs(window: MergedWindow, slots: Slot[], nowMs: number): 
 }
 
 /**
- * Where a planned buy window's schedule entry starts: its first slot's start, except for the hold through the
- * current quarter of a running hold the plan re-plans (runningHold.ts). That one carries on the running
- * window, so it keeps its key: the schedule entry then only gets a new end, and the Trading page and the
- * runtime see the same window rather than one ending as another starts.
+ * A running hold or charge keeps its original key. Changing only its end avoids stopping and
+ * restarting the charge loop when the schedule is replaced.
  */
 function buyWindowStartMs(window: MergedWindow, input: PlannerInput, isHold: boolean): number {
   if (isHold && input.runningHold && isRunningHoldSlot(input, window.slotIndexes[0])) return input.runningHold.startMs;
+  if (!isHold && input.runningBuy && window.slotIndexes[0] === 0) return input.runningBuy.startMs;
   return window.startMs;
 }
 

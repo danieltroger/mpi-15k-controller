@@ -92,6 +92,8 @@ export function plannerKnobsFromConfig(cfg: Config): PlannerKnobs {
     hold_bridge_minutes: boundedTradingKnob("hold_bridge_minutes", tradingConfig.hold_bridge_minutes),
     grid_off_saving_watts: boundedTradingKnob("grid_off_saving_watts", tradingConfig.grid_off_saving_watts),
     runtime_soc_floor_percent: Number(cfg.scheduled_power_selling.only_sell_above_soc),
+    only_buy_below_soc: Number(cfg.scheduled_power_buying.only_buy_below_soc),
+    start_buying_again_below_soc: Number(cfg.scheduled_power_buying.start_buying_again_below_soc),
     baseline_feed_watts: cfg.feed_from_battery_when_no_solar.feed_amount_watts,
     meter_calibration: plannerMeterCalibration(cfg.meter_calibration),
     // Corrected as the switch and automatic grid-off correct it, which warn about a bad value in this process

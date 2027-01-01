@@ -72,9 +72,18 @@ export function allocateHolds(context: AllocationContext, resultSoFar: SimResult
  * hold_min_window_minutes are dropped. Exported for the selftest that compares it with the whole pass.
  */
 export function holdQuarterByQuarter(pass: HoldPass) {
+  const beforeHolds = pass.current;
   acceptCheapestHolds(pass);
   bridgeHoldGaps(pass);
   pass.current = dropShortHoldRuns(pass.context, pass.current);
+  const { input, slots, feasibleVsBase } = pass.context;
+  if (input.runningBuyReplanEnabled && !feasibleVsBase(pass.current)) {
+    // A later hold can depend on energy saved by a short one we just dropped. Let the run
+    // search start over from the feasible plan. The running quarter and user holds are fixed
+    // in fixedBuyW, so clearing only the tentative holds preserves them.
+    for (const slot of slots) slot.holdW = 0;
+    pass.current = beforeHolds;
+  }
 }
 
 /** The power each slot's hold is written at: the hold pass's, and a running hold's own in its current quarter */

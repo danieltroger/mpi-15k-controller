@@ -11,7 +11,7 @@ import { saveAutoTraderState } from "./autoTraderState.ts";
 import { projectWithFixedWindows } from "./planner.ts";
 import { activeOwnedEntries, applyPlan, reconcileOwnership, stubActiveSellWindows } from "./scheduleOwnership.ts";
 import { buildPlannerInput, ownedEntriesAsWindows } from "./plannerInputs.ts";
-import { runPlan } from "./planRun.ts";
+import { plannerInputsChanged, runPlan } from "./planRun.ts";
 import { ensureStateLoaded, refreshStatus, type TraderCtx, withScheduleLock } from "./traderContext.ts";
 
 /**
@@ -28,7 +28,7 @@ import { ensureStateLoaded, refreshStatus, type TraderCtx, withScheduleLock } fr
  * projected breach concerns windows hours out, and even mid-gap the runtime's own
  * only_sell_above_soc cutoff hard-stops selling regardless of what the schedule says.
  */
-export async function runGuard(ctx: TraderCtx) {
+export async function runGuard(ctx: TraderCtx, allowRetry = true): Promise<void> {
   if (ctx.flags.planInFlight) {
     debugLog("Auto trader guard: skipped, plan in flight");
     return;
@@ -43,7 +43,8 @@ export async function runGuard(ctx: TraderCtx) {
     await ensureStateLoaded(ctx);
     const soc = untrack(ctx.clampedSocAh);
     if (soc === undefined) return;
-    const priceArea = untrack(ctx.config).automatic_trading.price_area;
+    const initial = untrack(ctx.config);
+    const priceArea = initial.automatic_trading.price_area;
     // For a breach decision slightly stale prices beat no guard run at all
     const prices = (await fetchPrices(priceArea).catch(() => undefined)) ?? getCachedPrices(priceArea);
     if (!prices) {
@@ -57,11 +58,13 @@ export async function runGuard(ctx: TraderCtx) {
       // Re-read inside the lock — a plan may have rewritten the schedules while we awaited the
       // price fetch, and reconciling against a stale snapshot would spuriously veto its windows
       const cfg = untrack(ctx.config);
+      if (plannerInputsChanged(initial, cfg)) return "stale";
       reconcileOwnership(ctx, cfg);
 
       // No expected spot: the breach check reads floor violations and SOC, which the terminal value doesn't
       // change, and a breach re-plans through runPlan, which estimates it outside this lock
       const baseInput = await buildPlannerInput(ctx, cfg, prices, guardSoc, undefined);
+      if (plannerInputsChanged(initial, untrack(ctx.config))) return "stale";
       const now = Date.now();
       const ourWindows = ownedEntriesAsWindows(ctx.state.owned_entries.selling, "power_watts").filter(
         window => window.endMs > now
@@ -106,7 +109,14 @@ export async function runGuard(ctx: TraderCtx) {
       return true;
     });
 
-    if (breach) {
+    if (breach === "stale") {
+      // Re-project once under the edited schedule and reserve settings before stopping any sell.
+      if (allowRetry) return runGuard(ctx, false);
+      ctx.state.guard = {
+        last_run_at: new Date().toISOString(),
+        last_action: "planner inputs changed twice — re-checking next tick",
+      };
+    } else if (breach) {
       const summary = await runPlan(ctx, {
         trigger: "guard",
         waitForTomorrow: false,
@@ -119,11 +129,15 @@ export async function runGuard(ctx: TraderCtx) {
           last_run_at: new Date().toISOString(),
           last_action: "projected breach; another plan is running — re-checking next tick",
         };
-      } else if (summary.startsWith("error:")) {
+      } else if (summary === "aborted" || !untrack(ctx.enabled)) {
+        return;
+      } else if (summary.startsWith("error:") || summary.startsWith("retry:")) {
         // No planner available (e.g. solar forecast fetch died) but the reserve is in danger —
         // shed our future sells rather than keep selling into a projected breach. Owned buys are
         // kept: they only add energy, i.e. help the reserve.
         await withScheduleLock(ctx, async () => {
+          // A dashboard edit during the failed request must not be undone by restoring stale buys.
+          reconcileOwnership(ctx, untrack(ctx.config));
           const keep = activeOwnedEntries(ctx, Date.now());
           keep.buying = { ...ctx.state.owned_entries.buying };
           applyPlan(ctx, [], [], keep);

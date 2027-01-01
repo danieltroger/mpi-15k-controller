@@ -51,6 +51,8 @@ export function holdGridImportKwh(context: Pick<AllocationContext, "input" | "sl
 export function slotHoldable(context: AllocationContext, slotIndex: number): boolean {
   const { input, slots, sellW, buyW } = context;
   const slot = slots[slotIndex];
+  // Even a trickle would ask the inverter to charge again before the release is confirmed.
+  if (input.runningBuyReplanEnabled && input.runningBuyStepDownStarted && slot.startMs <= input.nowMs) return false;
   return (
     slot.spot !== undefined &&
     slot.holdW === 0 &&

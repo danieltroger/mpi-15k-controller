@@ -8,8 +8,10 @@
  * terminal_value_min_saving_sek_per_kwh. All trial on the candidate schedule in place.
  */
 
-import { overlapsVeto, simulate } from "./simulate.ts";
+import { gridChargeWatts, overlapsVeto, simulate } from "./simulate.ts";
 import { preBuyWithTerminalValue } from "./blockBuying.ts";
+import { mergeAcceptedSlots } from "./planWindows.ts";
+import { SLOT_MS } from "./slotDuration.ts";
 import type { AllocationContext, PreBuyResult, SimResult } from "./planner.types.ts";
 
 /**
@@ -21,8 +23,45 @@ import type { AllocationContext, PreBuyResult, SimResult } from "./planner.types
  * peak sells it).
  */
 export function preBuyAtCheapHours(context: AllocationContext, resultSoFar: SimResult, notes: string[]): PreBuyResult {
-  if (context.valuation.endEnergySekPerKwh > 0) return preBuyWithTerminalValue(context, resultSoFar, notes);
+  // The block search also knows when to continue a running buy through the next quarter.
+  if (context.valuation.endEnergySekPerKwh > 0 || (context.input.runningBuyReplanEnabled && context.input.runningBuy)) {
+    return preBuyWithTerminalValue(context, resultSoFar, notes);
+  }
   return { ...preBuyAgainstUnavoidableImport(context, resultSoFar, notes), stockingBuySlots: new Set(), stockedKwh: 0 };
+}
+
+/**
+ * Arbitrage pairs can form longer chains together. Check the completed batch against the
+ * minimum length before writing it. Dropping just the buy can leave a sale below reserve,
+ * and dropping just the sale can leave expensive energy bought for no return. Later pairs
+ * were admitted against all earlier pairs, so undo the batch together if it cannot be written.
+ */
+export function allocateWritableArbitrage(
+  context: AllocationContext,
+  resultSoFar: SimResult,
+  acceptedSell: number[],
+  acceptedBuy: number[],
+  notes: string[]
+) {
+  const { input, slots, sellW, buyW } = context;
+  const minimum = input.knobs.min_window_minutes;
+  const sellCount = acceptedSell.length;
+  const buyCount = acceptedBuy.length;
+  const pairNotes: string[] = [];
+  const pairs = allocateArbitragePairs(context, resultSoFar, acceptedSell, acceptedBuy, pairNotes);
+  if (input.runningBuyReplanEnabled && pairs.arbitrageBuySlots.size && minimum * 60_000 > SLOT_MS) {
+    const buys = input.runningBuy ? [0, ...acceptedBuy] : acceptedBuy;
+    if (
+      mergeAcceptedSlots(slots, buys, buyW, "buy", minimum, !!input.runningBuy).droppedShort ||
+      mergeAcceptedSlots(slots, acceptedSell, sellW, "sell", minimum).droppedShort
+    ) {
+      for (const index of acceptedSell.splice(sellCount)) sellW[index] = 0;
+      for (const index of acceptedBuy.splice(buyCount)) buyW[index] = 0;
+      return { result: resultSoFar, arbitrageBuySlots: new Set<number>() };
+    }
+  }
+  notes.push(...pairNotes);
+  return pairs;
 }
 
 /**
@@ -49,12 +88,16 @@ export function allocateArbitragePairs(
       .map((slot, slotIndex) => ({ slot, slotIndex }))
       .filter(
         ({ slot, slotIndex }) =>
-          slotTradableForArbitrage(context, slotIndex) && !overlapsVeto(slot, input.buyVetoWindows)
+          slotTradableForArbitrage(context, slotIndex) &&
+          !slot.buyExtensionBlocked &&
+          gridChargeWatts(slot, knobs.max_buy_power_watts) > 0 &&
+          !overlapsVeto(slot, input.buyVetoWindows)
       )
       .sort((cheaper, pricier) => cheaper.slot.spot! - pricier.slot.spot!);
     // A sold slot moves more energy out than one bought slot puts in (after losses), so a
     // 1:1 pairing is net-battery-negative and would always fail under a binding reserve floor.
-    // Buy enough slots per sell slot to keep the pair battery-neutral or better.
+    // Buy enough slots per sell slot to keep the pair battery-neutral or better. With measured
+    // charging, even neighboring quarters may deliver different amounts as the limit expires.
     const buySlotKwh = (knobs.max_buy_power_watts * 0.25) / 1000;
     const sellSlotKwh = (Math.min(knobs.max_sell_power_watts, knobs.inverter_max_ac_output_watts) * 0.25) / 1000;
     const buysPerSell = Math.max(1, Math.ceil(sellSlotKwh / (buySlotKwh * roundTrip)));
@@ -62,11 +105,23 @@ export function allocateArbitragePairs(
     let pairs = 0;
     while (pairs < 60 && misses < 4) {
       const buyGroup: number[] = [];
-      for (const { slotIndex } of buyPool) {
-        if (slotTradableForArbitrage(context, slotIndex) && !buyGroup.includes(slotIndex)) buyGroup.push(slotIndex);
-        if (buyGroup.length === buysPerSell) break;
+      let totalWeight = 0;
+      let groupSpotCost = 0;
+      let enoughEnergy = false;
+      for (const { slot, slotIndex } of buyPool) {
+        if (!slotTradableForArbitrage(context, slotIndex)) continue;
+        buyGroup.push(slotIndex);
+        const weight = input.runningBuyReplanEnabled
+          ? (gridChargeWatts(slot, knobs.max_buy_power_watts) * slot.durationH) / 1000
+          : 1;
+        totalWeight += weight;
+        groupSpotCost += weight * slot.spot!;
+        enoughEnergy = input.runningBuyReplanEnabled
+          ? totalWeight * roundTrip >= sellSlotKwh
+          : buyGroup.length === buysPerSell;
+        if (enoughEnergy) break;
       }
-      if (buyGroup.length < buysPerSell) break;
+      if (!enoughEnergy) break;
       const lastBuyStart = Math.max(...buyGroup.map(slotIndex => slots[slotIndex].startMs));
       const sellPool = slots
         .map((slot, slotIndex) => ({ slot, slotIndex }))
@@ -80,7 +135,7 @@ export function allocateArbitragePairs(
         .sort((pricier, cheaper) => cheaper.slot.spot! - pricier.slot.spot!);
       if (!sellPool.length) break;
       // Even the best possible pairing must clear the margin on prices alone, else nothing can
-      const avgBuySpot = buyGroup.reduce((sum, slotIndex) => sum + slots[slotIndex].spot!, 0) / buyGroup.length;
+      const avgBuySpot = groupSpotCost / totalWeight;
       const bestPossible =
         (sellPool[0].slot.spot! + knobs.sell_bonus_sek_per_kwh) * roundTrip -
         (avgBuySpot + knobs.buy_surcharges_sek_per_kwh) * knobs.vat_multiplier;
@@ -175,6 +230,9 @@ function preBuyCandidates(context: AllocationContext): number[] {
       ({ slot, slotIndex }) =>
         slot.spot !== undefined &&
         slot.fixedSellW === 0 &&
+        (!input.runningBuyReplanEnabled || slot.fixedBuyW === 0) &&
+        !slot.buyExtensionBlocked &&
+        gridChargeWatts(slot, input.knobs.max_buy_power_watts) > 0 &&
         sellW[slotIndex] === 0 &&
         !overlapsVeto(slot, input.buyVetoWindows)
     )

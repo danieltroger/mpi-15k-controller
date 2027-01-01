@@ -8,9 +8,11 @@ import type { ForecastSpotSummary } from "./expectedSpotForecast.types.ts";
 
 export type PriceSlot15 = { startMs: number; spot: number };
 export type FixedWindow = { startMs: number; endMs: number; watts: number };
+/** How much energy can still use the pre-buy margin. Never a requirement to buy. */
+export type CommittedBuy = { targetSocPercent: number; validUntilMs: number };
 /**
  * Knobs are the automatic_trading config section verbatim (spread it in), plus what lives elsewhere
- * in the config: the runtime sell cutoff, the baseline night feed, the meter calibration and the grid-off
+ * in the config: the runtime sell and buy cutoffs, the baseline night feed, the meter calibration and the grid-off
  * switch's settings. The callers pass the knobs of plannerKnobBounds.ts corrected to their bounds.
  */
 export type PlannerKnobs = Pick<
@@ -56,8 +58,13 @@ export type PlannerKnobs = Pick<
   | "hold_bridge_minutes"
   | "grid_off_saving_watts"
 > & {
+  /** Also the gain required to interrupt a running charge to buy later. */
+  opportunistic_replan_min_gain_sek?: number;
   /** scheduled_power_selling.only_sell_above_soc — where the runtime cuts selling off */
   runtime_soc_floor_percent: number;
+  /** The charge loop's stop/resume thresholds, in percent. Older simulations omit these. */
+  only_buy_below_soc?: number;
+  start_buying_again_below_soc?: number;
   /** feed_from_battery_when_no_solar.feed_amount_watts */
   baseline_feed_watts: number;
   /** The meter_calibration section, corrected to its bounds: revenue is credited at what the meter counts (simulate.ts) */
@@ -114,6 +121,20 @@ export type PlannerInput = {
    */
   measuredFeedInW?: number;
   fixedBuys: FixedWindow[];
+  /** Off (or absent) leaves every running charge fixed and all power estimates at the requested setpoint. */
+  runningBuyReplanEnabled?: boolean;
+  /** The charge loop already hit the stop threshold and is waiting for SOC to fall below the resume threshold. */
+  buySocLimitHit?: boolean;
+  /** Smoothed power the grid connection can spare for charging. */
+  observedChargeLimit?: { watts: number; untilMs: number; limitedRequestW?: number };
+  /** A charging entry we own, kept through the current quarter when it is safe to re-plan. */
+  runningBuy?: FixedWindow;
+  /** While telemetry is stale or warming up, keep the full running window fixed. */
+  runningBuyObservationPending?: boolean;
+  runningBuyStepDownStarted?: boolean;
+  /** Voltage and current show that the battery is tapering, even if its estimated SOC looks low. */
+  buyTapering?: boolean;
+  committedBuy?: CommittedBuy;
   /**
    * A hold window of ours running at nowMs, in a re-plan that keeps the running windows (runningHold.ts): not
    * in fixedBuys. When the plan models holds it holds through the current quarter as written and is re-planned
@@ -226,6 +247,12 @@ export type PlanResult = {
    * or the plan only planned around it as given (the caller keeps it then).
    */
   runningHoldReshaped?: true;
+  /** As runningHoldReshaped, but the original key must now carry a charging window. */
+  runningBuyReshaped?: true;
+  /** Unrounded cash plus terminal credit, for a strictly positive gain check. */
+  totalValueSek?: number;
+  /** Unrounded SOC at the end of the last charging window, before any subsequent holds. */
+  endOfBuyingSocPercent?: number;
 };
 export type Slot = {
   startMs: number;
@@ -236,6 +263,11 @@ export type Slot = {
   houseW: number;
   fixedSellW: number;
   fixedBuyW: number;
+  gridChargeLimitW?: number;
+  /** This requested power hit the 85% threshold and is waiting to recover to 90%. */
+  limitedRequestW?: number;
+  /** No new charging allowed in this quarter immediately following a protected buy. */
+  buyExtensionBlocked?: true;
   /**
    * Feed-in a sell window running at nowMs has already ramped up to when this slot starts
    * (runningFeedAtNow). Only slot 0's is read — the simulation carries the feed level on from
@@ -273,6 +305,8 @@ export type SimResult = {
   /** The import an empty battery forces (the house's deficit at the emergency floor) — what pre-buying averts */
   shortfallImportWh: number;
   boughtWh: number;
+  /** Grid charge bought in each slot after the power limit and full-battery cutoff. */
+  boughtWhPerSlot: number[];
   socAfterSlot: number[];
   /** Average auto-export watts per slot (battery-full PV overflow) — 0 in slots without it */
   autoExportWPerSlot: number[];

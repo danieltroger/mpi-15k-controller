@@ -1,8 +1,7 @@
 /**
  * What a planning run plans around and which of our schedule entries survive it. The opportunistic and the
- * guard re-plans keep the windows of ours running right now: a sell or a buy runs on as written, as before,
- * while a running hold is handed to the planner to re-plan from the next quarter on (runningHold.ts). The
- * other runs (daily, startup, manual, veto-clear) pass nothing running and may reshape everything. No IO.
+ * guard re-plans keep running sells. A running hold and, when enabled, a running charge can be re-planned
+ * from the next quarter on. Other runs may also pass a running charge to preserve its key. No IO.
  */
 
 import { isHoldWindow } from "./plannerKnobBounds.ts";
@@ -14,7 +13,7 @@ import type { FixedWindow, PlannerInput, PlanResult } from "./planner.types.ts";
 type OwnedEntries = AutoTraderState["owned_entries"];
 
 export type ReplanAroundRunningWindows = {
-  /** What the plan ran on: the running windows it keeps whole as fixed windows, a running hold as runningHold */
+  /** What the plan ran on, including any running window it may reshape. */
   input: PlannerInput;
   result: PlanResult;
   /** The owned entries applyPlan keeps as they are, besides the plan's own windows */
@@ -23,48 +22,53 @@ export type ReplanAroundRunningWindows = {
 
 /**
  * Main: plans with the running windows of ours in `running` (activeOwnedEntries, or none) kept, and says
- * which entries to keep. Throws when the plan claims to have re-planned the running hold but has no window
- * carrying it on: applying that would end the hold mid-quarter without anything having decided it.
+ * which entries to keep. A re-planned window must be written back under the same key or applying the plan
+ * would interrupt the charge loop mid-quarter.
  */
 export function replanAroundRunningWindows(input: PlannerInput, running: OwnedEntries): ReplanAroundRunningWindows {
-  const runningHold = runningHoldEntry(running.buying, input.knobs.hold_enabled);
+  const active = runningBuyEntry(running.buying, input);
   const keptWhole: OwnedEntries = {
     selling: running.selling,
-    buying: Object.fromEntries(Object.entries(running.buying).filter(([key]) => key !== runningHold?.key)),
+    buying: Object.fromEntries(Object.entries(running.buying).filter(([key]) => key !== active?.key)),
   };
   const plannedInput: PlannerInput = {
     ...input,
     fixedSells: [...input.fixedSells, ...ownedEntriesAsWindows(keptWhole.selling, "power_watts")],
     fixedBuys: [...input.fixedBuys, ...ownedEntriesAsWindows(keptWhole.buying, "charging_power")],
-    ...(runningHold ? { runningHold: runningHold.window } : {}),
+    ...(active?.hold ? { runningHold: active.window } : active ? { runningBuy: active.window } : {}),
   };
   const result = generatePlan(plannedInput);
-  if (!runningHold || !result.runningHoldReshaped) {
+  if (!active || !(active.hold ? result.runningHoldReshaped : result.runningBuyReshaped)) {
     // Planned around as given (or nothing was running): every running entry stays as written
     return { input: plannedInput, result, keepOwned: running };
   }
-  const carriesItOn = result.buys.some(window => window.hold && window.startMs === runningHold.window.startMs);
+  const carriesItOn = result.buys.some(
+    window =>
+      Boolean(window.hold) === active.hold &&
+      window.startMs === active.window.startMs &&
+      window.watts === active.window.watts
+  );
   if (!carriesItOn) {
     throw new Error(
-      `the plan re-planned the running hold ${runningHold.key} but wrote no hold window starting there (buys: ${result.buys.map(window => `${new Date(window.startMs).toISOString()}→${new Date(window.endMs).toISOString()}@${window.watts}`).join(", ")})`
+      `the plan re-planned the running ${active.hold ? "hold" : "buy"} ${active.key} but wrote no matching window starting there (buys: ${result.buys.map(window => `${new Date(window.startMs).toISOString()}→${new Date(window.endMs).toISOString()}@${window.watts}`).join(", ")})`
     );
   }
   return { input: plannedInput, result, keepOwned: keptWhole };
 }
 
 /**
- * The buy entry of ours running now that is a hold: hold_enabled on and within the hold class, as the runtime
- * tells a hold (buying/scheduledBuyDecision.ts). Our windows don't overlap, so there is at most one.
+ * Our windows don't overlap. The caller has already reconciled user edits and filtered for active entries.
  */
-function runningHoldEntry(
+function runningBuyEntry(
   runningBuys: OwnedEntries["buying"],
-  holdEnabled: boolean
-): { key: string; window: FixedWindow } | undefined {
+  input: PlannerInput
+): { key: string; window: FixedWindow; hold: boolean } | undefined {
   for (const [key, entry] of Object.entries(runningBuys)) {
     const watts = Number(entry.charging_power);
     const window = { startMs: +new Date(key), endMs: +new Date(entry.end_time), watts };
-    if (isHoldWindow(watts, holdEnabled) && isFinite(window.startMs) && isFinite(window.endMs)) {
-      return { key, window };
+    const hold = isHoldWindow(watts, input.knobs.hold_enabled);
+    if ((hold || input.runningBuyReplanEnabled) && watts > 0 && isFinite(window.startMs) && isFinite(window.endMs)) {
+      return { key, window, hold };
     }
   }
   return undefined;

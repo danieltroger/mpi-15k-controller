@@ -28,18 +28,25 @@
  * blocks and can stock up for after the horizon, the sells get a second pass once the buys have filled the
  * battery, and the unpriced tail is priced at the expected spot where that is higher. With hold_enabled it
  * finally holds (holdAllocation.ts): in cheap dark quarters no trade took, the house runs from the grid
- * through a trickle buy window while the battery keeps its energy. A hold of ours already running is kept
- * through the current quarter and re-planned after it (runningHold.ts), not frozen like other running windows.
+ * through a trickle buy window while the battery keeps its energy. A running hold and, when enabled,
+ * a running charge can both be re-planned from the next quarter (runningHold.ts, runningBuy.ts).
  */
 
-import { simulate } from "./simulate.ts";
+import { reserveFloorWh, simulate } from "./simulate.ts";
 import { runningFeedAtNow, sellRampWattsPerMinute } from "./feedInRamp.ts";
 import { allocateSellsGreedily, bridgeSellValleys } from "./sellAllocation.ts";
 import { consolidateSellSlots } from "./sellConsolidation.ts";
-import { allocateArbitragePairs, preBuyAtCheapHours } from "./buyAllocation.ts";
+import { allocateWritableArbitrage, preBuyAtCheapHours } from "./buyAllocation.ts";
 import { allocateHolds, holdNote, holdWattsBySlot } from "./holdAllocation.ts";
 import { plannedHoldSlots } from "./holdSlots.ts";
 import { resolveRunningHold, runningHoldNote } from "./runningHold.ts";
+import {
+  chargingFeasible,
+  endOfBuyingSocPercent,
+  protectChargeEnd,
+  resolveRunningBuy,
+  runningBuyNotes,
+} from "./runningBuy.ts";
 import { mergeAcceptedSlots, toPlanned, type PackagingContext } from "./planWindows.ts";
 import { terminalValuationFor, type TerminalValuationResult } from "./terminalValue.ts";
 import { marginalEndEnergySekPerKwh, solarRefillFor } from "./terminalValueSolar.ts";
@@ -62,10 +69,11 @@ export { SLOT_MS };
 export function generatePlan(plannerInput: PlannerInput): PlanResult {
   // A running hold holds through the current quarter as written and is re-planned after it, or, in a plan that
   // can't value holding on, is planned around whole (runningHold.ts)
-  const { input, reshapesRunningHold } = resolveRunningHold(plannerInput);
+  const { input, reshapesRunningHold } = resolveRunningHold(resolveRunningBuy(plannerInput));
   const knobs = input.knobs;
   const notes: string[] = [];
   const slots = buildSlots(input);
+  protectChargeEnd(plannerInput, input, slots);
   const cap = input.capacityWh;
 
   const pricedSlots = slots.filter(slot => slot.spot !== undefined);
@@ -84,7 +92,8 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
   const buyW = new Array(slots.length).fill(0);
 
   const base = simulate(input, slots, sellW, buyW, valuation);
-  const feasibleVsBase = (result: SimResult) => result.violationWh <= base.violationWh + 1;
+  const feasibleVsBase = (result: SimResult) =>
+    result.violationWh <= base.violationWh + 1 && chargingFeasible(input, slots, buyW, result);
 
   // ---- Sell allocation (sellAllocation.ts, sellConsolidation.ts), then pre-buying against unavoidable
   // imports and, with a terminal value, stocking up (buyAllocation.ts) ----
@@ -128,7 +137,7 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
   }
 
   // ---- Arbitrage pairs (buyAllocation.ts) ----
-  const arbitrage = allocateArbitragePairs(allocation, current, acceptedSell, acceptedBuy, notes);
+  const arbitrage = allocateWritableArbitrage(allocation, current, acceptedSell, acceptedBuy, notes);
   current = arbitrage.result;
 
   // ---- Merge the trade windows (after all their passes so arbitrage sells merge in too) ----
@@ -147,7 +156,26 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
     current = simulate(input, slots, sellW, buyW, valuation);
   }
 
-  const { windows: buyWindows } = mergeAcceptedSlots(slots, acceptedBuy, buyW, "buy", knobs.min_window_minutes);
+  // The running quarter was fixed during allocation. Include it once in the written chain so even
+  // a one-quarter continuation keeps the original schedule key.
+  if (input.runningBuy) {
+    acceptedBuy.push(0);
+    buyW[0] = input.runningBuy.watts;
+  }
+  const { windows: buyWindows, droppedShort: droppedBuys } = mergeAcceptedSlots(
+    slots,
+    acceptedBuy,
+    buyW,
+    "buy",
+    knobs.min_window_minutes,
+    input.runningBuy !== undefined
+  );
+  if (input.runningBuyReplanEnabled && droppedBuys) {
+    for (const slotIndex of acceptedBuy) {
+      if (!buyWindows.some(window => window.slotIndexes.includes(slotIndex))) buyW[slotIndex] = 0;
+    }
+    current = simulate(input, slots, sellW, buyW, valuation);
+  }
 
   // ---- With a terminal value, the holds (holdAllocation.ts): last, in the quarters no trade took. Before
   // the buys they "averted" the shortfall at dearer quarters than the pre-buy would have bought at, and left
@@ -183,6 +211,7 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
   const buys = [...buyWindows, ...holdWindows]
     .sort((earlier, later) => earlier.startMs - later.startMs)
     .map(window => toPlanned(window, packaging));
+  runningBuyNotes(input, buys, notes);
 
   if (base.violationWh > 1) {
     notes.push(
@@ -219,7 +248,18 @@ export function generatePlan(plannerInput: PlannerInput): PlanResult {
     autoExportW: current.autoExportWPerSlot[index],
   }));
 
-  return { sells, buys, notes, projection, socSeries, ...(reshapesRunningHold ? { runningHoldReshaped: true } : {}) };
+  return {
+    sells,
+    buys,
+    notes,
+    projection,
+    socSeries,
+    ...(reshapesRunningHold ? { runningHoldReshaped: true } : {}),
+    ...(input.runningBuy ? { runningBuyReshaped: true } : {}),
+    ...(input.runningBuyReplanEnabled
+      ? { totalValueSek: current.revenueSek, endOfBuyingSocPercent: endOfBuyingSocPercent(input, slots, current, buyW) }
+      : {}),
+  };
 }
 
 /**
@@ -249,8 +289,8 @@ function droppedShortRunsNote(droppedShortRuns: number, knobs: PlannerInput["kno
 
 /**
  * Project SOC with only the given fixed windows (no new allocation). Used by the periodic guard to
- * check whether the already-written schedule is still safe under live SOC + fresh forecasts. A runningHold
- * counts as written, whole: this replays the schedule, it doesn't re-plan it.
+ * check whether the already-written schedule is still safe under live SOC + fresh forecasts. Running
+ * charges and holds count as written, whole, including when comparing gains on a proposed replacement.
  */
 export function projectWithFixedWindows(plannerInput: PlannerInput): {
   violationWh: number;
@@ -262,11 +302,22 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
   revenueSek: number;
   /** As generatePlan's endEnergyValueSek, 0 without a terminal value: compare plans on revenueSek plus this */
   endEnergyValueSek: number;
+  totalValueSek?: number;
+  endOfBuyingSocPercent?: number;
+  /** Charge actually delivered in the priced quarters covered by the original plan. */
+  boughtBeforeExpiryWh?: number;
+  /** Compare shortfalls during the original buy even when a later recovery improves the total. */
+  reserveBySlot?: { startMs: number; shortfallWh: number }[];
 } {
-  const { runningHold, ...withoutRunningHold } = plannerInput;
-  const input: PlannerInput = runningHold
-    ? { ...withoutRunningHold, fixedBuys: [...withoutRunningHold.fixedBuys, runningHold] }
-    : withoutRunningHold;
+  const { runningHold, runningBuy, ...withoutRunning } = plannerInput;
+  const input: PlannerInput = {
+    ...withoutRunning,
+    fixedBuys: [
+      ...withoutRunning.fixedBuys,
+      ...(runningHold ? [runningHold] : []),
+      ...(runningBuy ? [runningBuy] : []),
+    ],
+  };
   const slots = buildSlots(input);
   const pricedSlots = slots.filter(slot => slot.spot !== undefined);
   const { valuation } = horizonValuation(input, slots, pricedSlots);
@@ -279,6 +330,20 @@ export function projectWithFixedWindows(plannerInput: PlannerInput): {
     endSocPercent: Math.round((result.endSocWh / input.capacityWh) * 1000) / 10,
     revenueSek: Math.round((result.revenueSek - result.endEnergyValueSek) * 10) / 10,
     endEnergyValueSek: Math.round(result.endEnergyValueSek * 10) / 10,
+    ...(input.runningBuyReplanEnabled
+      ? {
+          totalValueSek: result.revenueSek,
+          endOfBuyingSocPercent: endOfBuyingSocPercent(input, slots, result) ?? input.socPercent,
+          reserveBySlot: slots.map((slot, index) => ({
+            startMs: slot.startMs,
+            shortfallWh: Math.max(0, reserveFloorWh(input, slot) - result.socAfterSlot[index]),
+          })),
+          boughtBeforeExpiryWh: result.boughtWhPerSlot.reduce(
+            (total, wh, index) => (slots[index].endMs <= (input.committedBuy?.validUntilMs ?? 0) ? total + wh : total),
+            0
+          ),
+        }
+      : {}),
   };
 }
 
@@ -354,6 +419,14 @@ export function buildSlots(input: PlannerInput): Slot[] {
       houseW: Math.max(0, houseLoadWattsAt(midMs)),
       fixedSellW: windowPowerAt(fixedSells, startMs, endMs),
       fixedBuyW: windowPowerAt(fixedBuys, startMs, endMs),
+      ...(input.runningBuyReplanEnabled &&
+      input.observedChargeLimit &&
+      effectiveStart < input.observedChargeLimit.untilMs
+        ? {
+            gridChargeLimitW: input.observedChargeLimit.watts,
+            limitedRequestW: input.observedChargeLimit.limitedRequestW,
+          }
+        : {}),
       feedInAtStartW: 0,
       runningWindowStartMs: undefined,
       holdW: 0,

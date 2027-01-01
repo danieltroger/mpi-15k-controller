@@ -22,7 +22,7 @@ export function useSetBuyingParameters({
   const { $usbValues, queueSetter, lastDecodedRound, unprovenWrites, requestSettingsReadback, settingsReadbackAtMs } =
     useInverterComms();
   const { batteryCurrentAmps } = useBatteryValuesProvider();
-  const { currentlyBuying } = wireBuyingSetters({
+  const { currentlyBuying, stepDownState } = wireBuyingSetters({
     stillFeedingIn,
     chargingAmperageForBuying,
     acChargeBatteryState: () => $usbValues.ac_charge_battery,
@@ -43,5 +43,6 @@ export function useSetBuyingParameters({
 
   useLogExpectedVsActualChargingAmperage(chargingAmperageForBuying, idleConsumptionWatts);
 
-  return { currentlyBuying };
+  // Keep the planner away from the window through the release too, until AC charging is confirmed off.
+  return { currentlyBuying, buyStepDownStarted: () => stepDownState().progress.phase !== "idle" };
 }

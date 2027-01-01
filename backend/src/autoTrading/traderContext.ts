@@ -7,6 +7,7 @@ import { type Accessor, untrack } from "solid-js";
 import type { get_config_object } from "../config/config.ts";
 import type { Config } from "../config/config.types.ts";
 import type { useInfluxClient } from "../utilities/InfluxClientProvider.ts";
+import type { ObservedCharge } from "./observedCharge.ts";
 import type { MqttValue } from "../sharedTypes.ts";
 import { type AutoTraderState, type AutoTraderStatus, loadAutoTraderState } from "./autoTraderState.ts";
 import { finishedWindows } from "./finishedWindows.ts";
@@ -24,11 +25,14 @@ export type TraderCtx = {
   clampedSocAh: Accessor<number | undefined>;
   /** The inverter's latest ac_input_total_active_power (negative while feeding) and when it arrived */
   gridPowerReading: Accessor<MqttValue | undefined>;
+  observedCharge?: ObservedCharge;
+  buyStepDownStarted?: Accessor<boolean>;
   influxClient: ReturnType<typeof useInfluxClient>;
   enabled: Accessor<boolean>;
   nextDailyRunAt: Accessor<string | undefined>;
   setStatus: (value: AutoTraderStatus) => void;
   state: AutoTraderState;
+  stateLoading?: Promise<AutoTraderState>;
   flags: {
     stateLoaded: boolean;
     planInFlight: boolean;
@@ -49,12 +53,17 @@ export type TraderCtx = {
  * trigger (or an early guard tick) can arrive before the 90-second startup timer has loaded it —
  * on 2026-07-12 that reconciled against the empty boot state, marked every schedule entry
  * user-owned and saved, permanently clobbering ownership. Both loaders are guarded by the same
- * flag, so whichever runs first wins and the other is a no-op.
+ * flag and share an in-flight read so a second loader cannot overwrite a just-applied plan.
  */
 export async function ensureStateLoaded(ctx: TraderCtx) {
   if (ctx.flags.stateLoaded) return;
-  ctx.state = await loadAutoTraderState();
-  ctx.flags.stateLoaded = true;
+  ctx.stateLoading ??= loadAutoTraderState();
+  const state = await ctx.stateLoading;
+  if (!ctx.flags.stateLoaded) {
+    ctx.state = state;
+    ctx.flags.stateLoaded = true;
+    delete ctx.stateLoading;
+  }
 }
 
 /**
